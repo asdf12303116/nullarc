@@ -45,6 +45,7 @@
 #include "nvmtl_native_render_multipass.h" /* Wave 7C / P10-3b: multi-pass live commit bridge */
 #include "nvmtl_native_present_iosurface.h" /* Wave 7C / P10-3b: native present fence-sync glue */
 #include "nvmtl_ctx_resilience.h" /* Phase 2: compositor-aware recovery & native fallback policy */
+#include "phx_hw_profiles.h" /* shared PCI profile registry: 0x15bf Phoenix1 and 0x1900 Hawk Point */
 static pthread_mutex_t g_resil_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_ctx_resilience_t g_resil;
 static void nvmtl_resil_ensure_locked(void)
@@ -188,6 +189,23 @@ static uint16_t nvmtl_pci_id_of(io_service_t accel, CFStringRef key)
     return v;
 }
 /* One Vulkan device per process: accept only the same registry accelerator after the first choice. */
+static bool nvmtl_vk_profile_matches(uint16_t vendor, uint32_t device)
+{
+    if (vendor != g_vendor) return false;
+    if (device == (uint32_t)g_pci_device) return true;
+    if (device > 0xffffu) return false;
+    /* The x86_64 macOS RADV release binary still reports the canned Phoenix/Hawk Point
+     * identity 0x1900 (AMD Radeon 780M Graphics). Phoenix1 0x15bf and Hawk Point 0x1900 are
+     * distinct PCI IDs for the same SUPPORTED gfx1103 profile; accept an equivalent profile
+     * instead of requiring one 16-bit ID across both APU generations. */
+    phx_hw_profile_t pci_profile, candidate_profile;
+    if (!phx_hw_profile_lookup(g_vendor, g_pci_device, PHX_PCI_REV_ANY, PHX_CU_COUNT_UNKNOWN, &pci_profile) ||
+        !phx_hw_profile_lookup(vendor, (uint16_t)device, PHX_PCI_REV_ANY, PHX_CU_COUNT_UNKNOWN, &candidate_profile))
+        return false;
+    return pci_profile.support_tier == PHX_HW_TIER_SUPPORTED &&
+           candidate_profile.support_tier == PHX_HW_TIER_SUPPORTED &&
+           strcmp(pci_profile.gfx_target, candidate_profile.gfx_target) == 0;
+}
 uint16_t nvmtl_vk_set_accelerator(mach_port_t accel)
 {
     uint64_t identity = 0;
@@ -1097,7 +1115,7 @@ static int nvmtl_vk_initialize(void)
     unsigned matches = 0;
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties candidate; pvkGetPhysicalDeviceProperties(pds[i], &candidate);
-        if (candidate.vendorID == g_vendor && candidate.deviceID == g_pci_device) {
+        if (nvmtl_vk_profile_matches(candidate.vendorID, candidate.deviceID)) {
             g_pdev = pds[i]; pp = candidate; matches++;
         }
     }
@@ -2373,7 +2391,11 @@ static VkResult nvmtl_alloc_opaque_image_mem(const VkMemoryRequirements *mr, voi
    Off unless the variable is exactly "1". */
 static int nvmtl_phoenix_color_gtt(uint32_t format, uint32_t type)
 {
-    if (g_device_id != 0x1900 || nvmtl_vk_vendor() != 0x1002 || type != 2 ||
+    phx_hw_profile_t profile;
+    if (nvmtl_vk_vendor() != 0x1002 || type != 2 ||
+        !phx_hw_profile_lookup(g_vendor, g_pci_device, PHX_PCI_REV_ANY, PHX_CU_COUNT_UNKNOWN, &profile) ||
+        profile.support_tier != PHX_HW_TIER_SUPPORTED || !profile.is_apu ||
+        profile.gfx_ip.major != 11u || profile.gfx_ip.minor != 0u || profile.gfx_ip.rev != 1u ||
         (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB &&
          format != VK_FORMAT_R8_UNORM && format != VK_FORMAT_R16G16B16A16_SFLOAT)) return 0;
     const char *mode = getenv("NVMTL_PHOENIX_COLOR_GTT");

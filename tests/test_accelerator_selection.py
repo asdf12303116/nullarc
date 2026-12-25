@@ -69,7 +69,18 @@ uint16_t nvmtl_pci_id_of(unsigned p,const char *key) {
 }
 static uint16_t g_vendor,g_pci_device;
 static uint64_t g_accelerator_id;
+struct phx_hw_profile_t { int support_tier; char gfx_target[16]; bool is_apu; struct { uint8_t major,minor,rev,reserved; } gfx_ip; };
+enum { PHX_HW_TIER_SUPPORTED = 1, PHX_HW_TIER_EXPERIMENTAL = 2 };
+#define PHX_PCI_REV_ANY 0xFFFFu
+#define PHX_CU_COUNT_UNKNOWN 0
+static bool phx_hw_profile_lookup(uint16_t vendor,uint16_t device,uint16_t,uint16_t,phx_hw_profile_t *out) {
+    if (vendor != 0x1002) return false;
+    if (device == 0x15bf || device == 0x1900) { *out = {PHX_HW_TIER_SUPPORTED, "gfx1103", true, {11,0,1,0}}; return true; }
+    if (device == 0x1901 || device == 0x15c8) { *out = {PHX_HW_TIER_EXPERIMENTAL, "gfx1103", true, {11,0,4,0}}; return true; }
+    return false;
+}
 '''
+        code += method(source, 'static bool nvmtl_vk_profile_matches(')
         code += method(source, 'uint16_t nvmtl_vk_set_accelerator(')
         code += method(source, 'uint16_t nvmtl_vk_vendor(')
         code += r'''
@@ -98,7 +109,11 @@ int main() {
     devices[0]={0x10de,0x28e0}; devices[1]={0x1002,0x1900};
     assert(select_device()==0 && g_pdev==2);
     devices[0]={0x1002,0x1901};
-    assert(select_device()==0 && g_pdev==2); // Same vendor is insufficient.
+    assert(select_device()==0 && g_pdev==2); // Same vendor is insufficient (EXPERIMENTAL profile).
+    count=1; devices[0]={0x1002,0x15bf};
+    assert(select_device()==0 && g_pdev==1); // Phoenix1 15bf aliases to SUPPORTED gfx1103 profile.
+    count=2; devices[0]={0x1002,0x15bf}; devices[1]={0x1002,0x1900};
+    assert(select_device()==-1 && !g_pdev); // Two equivalent 780M devices fail closed.
     devices[0]=devices[1];
     assert(select_device()==-1 && !g_pdev); // Same-model ambiguity fails closed.
     devices[0]=devices[1]={0x10de,0x28e0};
