@@ -216,8 +216,9 @@ void testLegacyModeTableIsUnchanged() {
     const phx::hidpi::Limits limits = testLimits();
     phx::hidpi::ModeSet legacy{};
     assert(phx::hidpi::build(panel, limits, true, legacy));
-    assert(legacy.count == 6);
-    const int32_t expectIds[6] = { 1, 2, 0x100, 0x101, 0x102, 0x103 };
+    // This branch exposes only the verified 1440x900 scaled layout alongside 1x and exact 2x.
+    const int32_t expectIds[] = { 1, 2, 0x100 };
+    assert(legacy.count == sizeof(expectIds) / sizeof(expectIds[0]));
     for (uint32_t i = 0; i < legacy.count; ++i) {
         assert(legacy.mode[i].id == expectIds[i]);
         assert(legacy.mode[i].refreshMilliHz == 0);
@@ -238,6 +239,13 @@ void testLegacyModeTableIsUnchanged() {
         assert(a.refreshMilliHz == b.refreshMilliHz && a.vTotal == b.vTotal);
     }
     assert(legacy.current == 1 && legacy.startup == 1);
+    phx::hidpi::Refusal why = phx::hidpi::kNone;
+    assert(phx::hidpi::select(legacy, 0x100, limits, why));
+    const auto &scaled = legacy.mode[legacy.current];
+    assert(scaled.hiRes && scaled.scaled && scaled.backingW == 2880 && scaled.backingH == 1800);
+    assert(scaled.rasterW == kRasterW && scaled.rasterH == kRasterH);
+    assert(!phx::hidpi::select(legacy, 0x40000100, limits, why));
+    assert(why == phx::hidpi::kNotRegistered && legacy.mode[legacy.current].id == 0x100);
 }
 
 void testMultiRefreshModeTable() {
@@ -248,13 +256,13 @@ void testMultiRefreshModeTable() {
 
     phx::hidpi::ModeSet legacy{};
     assert(phx::hidpi::build(panel, limits, true, false, legacy));
-    assert(legacy.count == 6);
+    assert(legacy.count == 3);
 
     phx::hidpi::ModeSet multi{};
     assert(phx::hidpi::build(panel, limits, true, true, multi));
-    assert(multi.count == 12);
+    assert(multi.count == 2 * legacy.count);
     assert(multi.current == 1 && multi.startup == 1);
-    for (uint32_t i = 0; i < 6; ++i) {
+    for (uint32_t i = 0; i < legacy.count; ++i) {
         const auto &p = multi.mode[i];
         const auto &l = legacy.mode[i];
         assert(p.id == l.id);
@@ -264,12 +272,10 @@ void testMultiRefreshModeTable() {
         assert(p.preferred == l.preferred && p.presentable == l.presentable);
         assert(p.refreshMilliHz == 120000 && p.vTotal == kVTot120);
     }
-    const int32_t expectSecondary[6] = { 0x40000001, 0x40000002, 0x40000100,
-                                         0x40000101, 0x40000102, 0x40000103 };
-    for (uint32_t i = 0; i < 6; ++i) {
+    for (uint32_t i = 0; i < legacy.count; ++i) {
         const auto &p = multi.mode[i];
-        const auto &s = multi.mode[6 + i];
-        assert(s.id == expectSecondary[i]);
+        const auto &s = multi.mode[legacy.count + i];
+        assert(s.id == (p.id | 0x40000000));
         assert((s.id & phx::hidpi::kSecondaryRefreshIdFlag) != 0);
         assert(s.backingW == p.backingW && s.backingH == p.backingH);
         assert(s.rasterW == p.rasterW && s.rasterH == p.rasterH && s.pitch == p.pitch);
@@ -293,7 +299,7 @@ void testMultiRefreshModeTable() {
     unsupported.pixelClock = 1000000000ull;
     phx::hidpi::ModeSet unsupportedSet{};
     assert(phx::hidpi::build(unsupported, limits, true, true, unsupportedSet));
-    assert(unsupportedSet.count == 6);
+    assert(unsupportedSet.count == legacy.count);
     for (uint32_t i = 0; i < unsupportedSet.count; ++i) {
         assert(unsupportedSet.mode[i].refreshMilliHz == 0);
         assert(unsupportedSet.mode[i].vTotal == 0);
