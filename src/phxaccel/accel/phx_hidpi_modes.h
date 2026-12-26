@@ -63,10 +63,7 @@ inline constexpr uint32_t kScaleInvertY = 0x00000040;         // kIOScaleInvertY
 // backing is twice it at density 2.0. Only presentable ones are registered.
 struct Candidate { uint32_t pointsW, pointsH; };
 inline constexpr Candidate kHiDpiCandidates[] = {
-    { 1440, 900 },    // backing 2880x1800 -- the above-native case the task asks to prove
-    { 1600, 1000 },   // backing 3200x2000
-    { 1152, 720 },    // backing 2304x1440
-    { 1024, 640 },    // backing 2048x1280
+    { 1440, 900 },    // backing 2880x1800 -- the only scaled layout with a verified DCN plan
 };
 inline constexpr uint32_t kHiDpiCandidateCount = sizeof(kHiDpiCandidates) / sizeof(kHiDpiCandidates[0]);
 inline constexpr uint32_t kHiDpiScale = 2;   // density 2.0
