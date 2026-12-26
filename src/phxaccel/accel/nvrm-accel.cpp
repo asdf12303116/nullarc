@@ -37,8 +37,8 @@ static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
                                            unsigned long long len, unsigned long long align);
 static void               nvAccelGpuVaFree(IOAccelMemoryMap *map);
 static bool               nvAccelFlipTo(IOAccelResource2 *res);
-static bool               nvAccelCopyToScanout(IOAccelResource2 *res);
-void                      nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2);
+static bool nvAccelCopyToScanout(IOAccelResource2 *res);
+static void               nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2);
 bool                      nvAccelResHasContent(IOAccelResource2 *res);
 static void               nvAccelWriteStamp(int index, unsigned int value);
 #ifdef NMX_ACCEL
@@ -1732,6 +1732,13 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         ALOG("iop: K6 transaction #%lld (head %u #%lld) on the panel: %ux%u pitch %u from %s — 64 samples: nonzero %u varied %u", (long long)n, head, (long long)nh, w, h, pitch,
              fromRes ? "our VRAM resource" : "the IOSurface's memory", nz, varied);
     }
+    if (fb) {
+        const OSSymbol *wakeSym = OSSymbol::withCStringNoCopy(PHX_FB_FN_WAKE_FRAME_PRESENTED);
+        if (wakeSym) {
+            (void)fb->callPlatformFunction(wakeSym, false, nullptr, nullptr, nullptr, nullptr);
+            wakeSym->release();
+        }
+    }
     return kIOReturnSuccess;
 }
 
@@ -3374,6 +3381,13 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
              nvScanoutCopies, w, h, rows, rowb, vm->fKva, pitch, q.kva,
              (unsigned long long)q.phys, q.pitch,
              nvScanoutCopies == NVSCANOUT_COPY_MAX ? "  [CAP REACHED -- stopping, panel keeps this frame]" : "");
+    if (a->fFB) {
+        const OSSymbol *wakeSym = OSSymbol::withCStringNoCopy(PHX_FB_FN_WAKE_FRAME_PRESENTED);
+        if (wakeSym) {
+            (void)a->fFB->callPlatformFunction(wakeSym, false, nullptr, nullptr, nullptr, nullptr);
+            wakeSym->release();
+        }
+    }
     return true;
 }
 

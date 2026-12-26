@@ -31,14 +31,18 @@
 //   1. userBrightness survives every transient. Only a non-zero user request
 //      changes it. A zero is always the system's transient dim/blank level and
 //      is never adopted as the persistent target.
-//   2. Power-off leaves userBrightness untouched; power-on restores it exactly.
+//   2. Power-off leaves userBrightness untouched. A wake arms a short dark
+//      hold and restores userBrightness exactly only after the first post-wake
+//      frame is confirmed; a cancelled fade still restores on power(true).
 //      Nothing is captured from the hardware on the way down.
 //   3. A mode-set / controller rebind re-programs userBrightness even when the
 //      power state did not change.
-//   4. A brightness request while the panel is powered off is remembered, not
-//      written, so it cannot light the panel during sleep.
+//   4. A brightness request while the panel is powered off or waiting for its
+//      first wake frame is remembered, not written, so it cannot light the panel.
 //   5. Initial hardware adoption clamps into [minLevel, maxLevel] and falls
 //      back to a safe, non-zero default when the PWM reads 0 or cannot be read.
+//   6. A transient fade (AppleBacklightDisplay's non-linear brightness channel)
+//      changes the active PWM level only; it never overwrites userBrightness.
 #pragma once
 
 #include <stdint.h>
@@ -220,6 +224,7 @@ public:
         userBrightness_ = adopted;
         activeBrightness_ = readable ? adopted : 0;
         dimmed_ = activeBrightness_ == 0;
+        wakePending_ = false;
         // Reconcile the PWM with the adopted target before publishing it.
         if (readable && powered_ && adopted != hwLevel) {
             r.action = Action::kWrite;
@@ -228,10 +233,12 @@ public:
         return r;
     }
 
-    // A brightness parameter from the display stack.
+    // A brightness parameter from the display stack for the persistent
+    // user channel (CoreBrightness linear/usable-linear brightness).
     //
     // Non-zero: a deliberate user target. It updates userBrightness immediately
-    //   and is written when the panel is powered (otherwise it waits for wake).
+    //   and is written when the panel is powered and not waiting for its first
+    //   post-wake frame (otherwise it waits for wake/first frame).
     // Zero: the system's transient dim/blank value (AppleBacklightDisplay puts
     //   the panel to sleep with brightness 0). It dims the panel but NEVER
     //   overwrites the saved user target.
@@ -242,7 +249,7 @@ public:
             ++suppressedZeroCount_;
             activeBrightness_ = 0;
             dimmed_ = true;
-            if (powered_) {
+            if (powered_ && !wakePending_) {
                 r.action = Action::kWriteZero;
                 r.level = 0;
             }
@@ -251,30 +258,89 @@ public:
         const uint32_t target = clampLevel(level);
         userBrightness_ = target;
         if (powered_) {
+            if (wakePending_) {
+                // The first post-wake frame still owns the panel; remember the
+                // new target and let firstFrameAfterWake() light it.
+                activeBrightness_ = 0;
+                dimmed_ = true;
+                return r;
+            }
             activeBrightness_ = target;
             dimmed_ = false;
             r.action = Action::kWrite;
             r.level = target;
         }
         // While powered off the target is remembered only: the panel stays dark
-        // and the next power-on restores it. activeBrightness_ remains 0.
+        // and the first post-wake frame restores it. activeBrightness_ remains 0.
         return r;
     }
 
-    // Display/connection power, DPMS, system sleep. Idempotent.
-    Request power(bool on) {
+    // A transient system fade from AppleBacklightDisplay's brightness channel
+    // (the fade to 1 then 0 before display sleep). It may dim or blank the
+    // powered panel, but it never changes the persistent user target.
+    Request transientSet(uint32_t level) {
+        initialized_ = true;
         Request r;
-        if (on == powered_) return r;   // repeated on/off must not re-save or re-write
-        powered_ = on;
-        if (!on) {
-            // Keep userBrightness_ exactly as the user left it. Do not capture
-            // the PWM: that value is quantised and may already be a dim step.
+        if (!powered_ || wakePending_) return r;   // never light a dark/pending panel
+        if (level == 0) {
             activeBrightness_ = 0;
             dimmed_ = true;
             r.action = Action::kWriteZero;
             r.level = 0;
             return r;
         }
+        const uint32_t target = clampLevel(level);
+        activeBrightness_ = target;
+        dimmed_ = target != userBrightness_;
+        r.action = Action::kWrite;
+        r.level = target;
+        return r;
+    }
+
+    // Display/connection power, DPMS, system sleep. Idempotent.
+    // Turning off blanks and keeps userBrightness. Turning on arms a short
+    // dark hold until firstFrameAfterWake() confirms a fresh frame. A repeated
+    // power(true) while the panel was only transiently dimmed restores the
+    // user target immediately (a cancelled sleep fade).
+    Request power(bool on) {
+        Request r;
+        if (on == powered_) {
+            if (on && !wakePending_ && dimmed_) {
+                activeBrightness_ = userBrightness_;
+                dimmed_ = false;
+                ++restoreCount_;
+                r.action = Action::kWrite;
+                r.level = userBrightness_;
+            }
+            return r;
+        }
+        powered_ = on;
+        if (!on) {
+            // Keep userBrightness_ exactly as the user left it. Do not capture
+            // the PWM: that value is quantised and may already be a dim step.
+            activeBrightness_ = 0;
+            dimmed_ = true;
+            wakePending_ = false;
+            r.action = Action::kWriteZero;
+            r.level = 0;
+            return r;
+        }
+        // Wake: keep the panel blank until the first fresh frame is presented.
+        activeBrightness_ = 0;
+        dimmed_ = true;
+        wakePending_ = true;
+        r.action = Action::kWriteZero;
+        r.level = 0;
+        return r;
+    }
+
+    // The first confirmed frame after wake. Releases the dark hold and restores
+    // the exact persistent user target. Also used by the bounded timeout path
+    // so a lost frame can never leave the panel dark forever.
+    Request firstFrameAfterWake() {
+        Request r;
+        if (!powered_ || !wakePending_) return r;
+        wakePending_ = false;
         activeBrightness_ = userBrightness_;
         dimmed_ = false;
         ++restoreCount_;
@@ -283,15 +349,15 @@ public:
         return r;
     }
 
-    // Controller enable, mode-set and display/parameter rebind: re-program the
+    // Controller enable, mode-set and display/rebind: re-program the
     // saved user target even though the power state did not change. While the
-    // panel is off the request is deferred to the next power-on.
+    // panel is off or waiting for its first wake frame the request is deferred.
     Request restore() {
         Request r;
-        ++restoreCount_;
-        if (!powered_) return r;
+        if (!powered_ || wakePending_) return r;
         activeBrightness_ = userBrightness_;
         dimmed_ = false;
+        ++restoreCount_;
         r.action = Action::kWrite;
         r.level = userBrightness_;
         return r;
@@ -301,6 +367,7 @@ public:
     uint32_t activeBrightness() const { return activeBrightness_; }
     bool powered() const { return powered_; }
     bool dimmed() const { return dimmed_; }
+    bool wakePending() const { return wakePending_; }
     bool initialized() const { return initialized_; }
 
     Diag snapshot() const {
@@ -335,6 +402,7 @@ private:
         activeBrightness_ = defaultLevel_;
         powered_ = true;
         dimmed_ = false;
+        wakePending_ = false;
     }
 
     uint32_t minLevel_ = kDefaultMinLevel;
@@ -344,6 +412,7 @@ private:
     uint32_t activeBrightness_ = kDefaultLevel;
     bool powered_ = true;
     bool dimmed_ = false;
+    bool wakePending_ = false;
     bool initialized_ = false;
     uint32_t restoreCount_ = 0;
     uint32_t suppressedZeroCount_ = 0;

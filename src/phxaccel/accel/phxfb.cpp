@@ -353,6 +353,9 @@ static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
 // to a safe non-zero level instead of propagating black.
 static constexpr uint32_t kBlMinUser = 1;
 static constexpr uint32_t kBlDefaultUser = kBlMax / 2;
+// A wake waits at most this long for the first fresh frame before restoring
+// the user target anyway. This bounds the dark hold if no frame arrives.
+static constexpr uint32_t kBlWakeTimeoutMs = 750;
 
 static constexpr const char *kBlVariable = "phxfb-brightness";
 
@@ -498,6 +501,10 @@ class PhxAMDFB : public IOFramebuffer {
     phx::backlight::PowerState fBlPower{kBlMinUser, kBlMax, kBlDefaultUser};
     uint32_t fBlBootLevel = 0;
     uint32_t fBlLastLinear = 0;
+    // Atomic mirrors of fBlPower's wake hold for frame paths and the VBL
+    // timeout worker; the authoritative state stays in fBlPower under fBlLock.
+    int fBlWakePending = 0;
+    uint64_t fBlWakeDeadline = 0;
     unsigned fAliasTries = 0;    // mapping/pixel verification attempts
     unsigned fAliasWaits = 0;    // metadata waits do not spend verification attempts
     static constexpr unsigned kAliasVerifyLimit = phx780m::kAliasVerifyLimit;
@@ -1688,6 +1695,8 @@ class PhxAMDFB : public IOFramebuffer {
         OSAddAtomic64(1, &gZcScaledHanded);
         request->status = kOk;
         gZcLastStatus = request->status;
+        // A confirmed scaled latch is the fresh wake frame: release the dark hold.
+        backlightNotePresentedFrame("hidpi");
         return kIOReturnSuccess;
     }
 
@@ -2766,6 +2775,10 @@ private:
         }
         request->status = phx::dcnzc::kOk;
         gZcLastStatus = request->status;
+        // On the first frame after wake, wait for this flip's own latch before
+        // releasing the backlight dark hold; otherwise restore is a no-op.
+        if (__atomic_load_n(&fBlWakePending, __ATOMIC_ACQUIRE) && zcWaitCurrentLatched(50))
+            backlightNotePresentedFrame("zero-copy");
         IOLockUnlock(fZcLock);
         OSAddAtomic64(1, &gZcFlips);
         return kIOReturnSuccess;
@@ -2902,6 +2915,7 @@ private:
     static void vblFire(OSObject *p0, IOTimerEventSource *) {
         PhxAMDFB *me = (PhxAMDFB *)p0;
         if (__atomic_load_n(&me->fStopping, __ATOMIC_ACQUIRE)) return;
+        me->maybeBacklightWakeTimeout();
         const uint64_t at = mach_absolute_time(), due = me->fVblNext;
         uint64_t near; nanoseconds_to_absolutetime(50000, &near);
         if (gVblStaged && due > at + near) { me->fVblTimer->wakeAtTime(due); return; }   // an early stage
@@ -3116,14 +3130,17 @@ public:
         }
         return true;
     }
-    bool backlightSet(uint32_t level, bool linear) {
+    bool backlightSet(uint32_t level, bool linear, bool persistent) {
         if (!fBlLock) return false;
         IOLockLock(fBlLock);
-        const phx::backlight::Request r = fBlPower.userSet(level);
+        // The non-linear brightness parameter is AppleBacklightDisplay's
+        // transient fade (1 then 0 on display sleep); it must never overwrite
+        // the persistent user target. CoreBrightness drives linear/usable-linear.
+        const phx::backlight::Request r = persistent ? fBlPower.userSet(level) : fBlPower.transientSet(level);
         const bool ok = applyBacklightLocked(r);
         // Only the linear slider channel is suitable for the next boot.
         // AppleBacklightDisplay also sends brightness=1/0 on idle and 255 on rebind.
-        if (ok && linear && level && level <= kBlMax && fBlPower.powered())
+        if (ok && persistent && linear && level && level <= kBlMax && fBlPower.powered())
             __atomic_store_n(&fBlLastLinear, level, __ATOMIC_RELEASE);
         const phx::backlight::Diag d = snapshotBacklightLocked();
         IOLockUnlock(fBlLock);
@@ -3150,6 +3167,31 @@ public:
         return d.userBrightness;
     }
     uint32_t backlightUserLevel() const { return fBlPower.userBrightness(); }
+    // First fresh frame after wake (or the bounded timeout): release the dark
+    // hold and restore the persistent user brightness. Safe to call from any
+    // frame path; it is a cheap atomic no-op outside a wake hold.
+    void backlightNotePresentedFrame(const char *why) {
+        if (!fBlLock || !__atomic_load_n(&fBlWakePending, __ATOMIC_ACQUIRE)) return;
+        IOLockLock(fBlLock);
+        const phx::backlight::Request r = fBlPower.firstFrameAfterWake();
+        if (r.action == phx::backlight::Action::kNone) { IOLockUnlock(fBlLock); return; }
+        (void)applyBacklightLocked(r);
+        const phx::backlight::Diag d = snapshotBacklightLocked();
+        IOLockUnlock(fBlLock);
+        __atomic_store_n(&fBlWakeDeadline, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&fBlWakePending, 0, __ATOMIC_RELEASE);
+        publishBacklightDiag(d);
+        PFBLOG("backlight: wake frame on %s, user %u active %u restores %u",
+               why ? why : "?", d.userBrightness, d.activeBrightness, d.restoreCount);
+    }
+    // Called from the VBL worker: if a wake hold never saw a frame, restore
+    // the user target when its deadline passes so the panel can never stay dark.
+    void maybeBacklightWakeTimeout() {
+        if (!__atomic_load_n(&fBlWakePending, __ATOMIC_ACQUIRE)) return;
+        const uint64_t deadline = __atomic_load_n(&fBlWakeDeadline, __ATOMIC_ACQUIRE);
+        if (!deadline || mach_absolute_time() < deadline) return;
+        backlightNotePresentedFrame("timeout");
+    }
     void displayPower(bool on) {
         // The display state is recorded even when there is no backlight to drive: the frame path classifies a dark
         // panel under its own counter instead of reporting an unsupported frame or a latch timeout.
@@ -3174,15 +3216,28 @@ public:
         }
         if (!fBacklight || !fBlLock) return;
         IOLockLock(fBlLock);
-        if (on == fBlPower.powered()) { IOLockUnlock(fBlLock); return; }   // idempotent on/off
+        const bool wasWakePending = fBlPower.wakePending();
+        // Power off/on and repeated power-on are all delegated to the state
+        // machine: a cancelled transient fade restores immediately, a real
+        // wake arms the first-frame dark hold, and duplicates are no-ops.
         const phx::backlight::Request r = fBlPower.power(on);
         (void)applyBacklightLocked(r);
+        const bool wakePending = fBlPower.wakePending();
+        if (wakePending && !wasWakePending) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(kBlWakeTimeoutMs, kMillisecondScale, &deadline);
+            __atomic_store_n(&fBlWakeDeadline, deadline, __ATOMIC_RELEASE);
+        } else if (!wakePending) {
+            __atomic_store_n(&fBlWakeDeadline, 0, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&fBlWakePending, wakePending ? 1 : 0, __ATOMIC_RELEASE);
         const phx::backlight::Diag d = snapshotBacklightLocked();
         IOLockUnlock(fBlLock);
-        fBacklight->setProperty("PhxDark", !on);
+        fBacklight->setProperty("PhxDark", d.activeBrightness == 0);
         publishBacklightDiag(d);
-        PFBLOG("backlight: display power %s, user %u active %u restores %u",
-               on ? "on" : "off", d.userBrightness, d.activeBrightness, d.restoreCount);
+        PFBLOG("backlight: display power %s, user %u active %u restores %u wake=%u",
+               on ? "on" : "off", d.userBrightness, d.activeBrightness, d.restoreCount,
+               wakePending ? 1u : 0u);
     }
     bool backlightDark() const { return !fBlPower.powered(); }
     bool displayAsleep() const { return fDisplayAsleep; }
@@ -4640,6 +4695,10 @@ public:
             return zcFlip(static_cast<PhxZeroCopyFlipRequest *>(p1));
         if (fn && fn->isEqualTo(PHX_FB_FN_ZEROCOPY_HOME))
             return zcHome(true, phx::dcnzc::kHomeReasonPlatform);
+        if (fn && fn->isEqualTo(PHX_FB_FN_WAKE_FRAME_PRESENTED)) {
+            backlightNotePresentedFrame("cpu-copy");
+            return kIOReturnSuccess;
+        }
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
             NVRMVramRequest *r = (NVRMVramRequest *)p1;
             if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
@@ -4719,8 +4778,13 @@ public:
         setProperty("PhxDark", fFB->backlightDark());
         if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey
             && paramName != gIODisplayUsableLinearBrightnessKey) return false;
-        if (!fFB->backlightSet(value, paramName == gIODisplayLinearBrightnessKey)) return false;
-        // fLevel is the persistent user target: a transient 0 dims the panel but does not change it.
+        // CoreBrightness drives linear/usable-linear for the user slider and
+        // brightness keys. AppleBacklightDisplay uses the plain brightness
+        // parameter for its sleep fade (1 then 0), which must stay transient.
+        const bool isLinear = paramName == gIODisplayLinearBrightnessKey ||
+                              paramName == gIODisplayUsableLinearBrightnessKey;
+        if (!fFB->backlightSet(value, isLinear, isLinear)) return false;
+        // fLevel is the persistent user target: a transient fade never changes it.
         fLevel = fFB->backlightUserLevel();
         return true;
     }

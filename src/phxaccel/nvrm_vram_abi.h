@@ -22,6 +22,7 @@
 #define PHX_FB_ABI_ZEROCOPY_VERSION 3u
 #define PHX_FB_FN_ZEROCOPY_FLIP     "phxZeroCopyFlip"
 #define PHX_FB_FN_ZEROCOPY_HOME     "phxZeroCopyHome"
+#define PHX_FB_FN_WAKE_FRAME_PRESENTED "phxWakeFramePresented"
 
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 

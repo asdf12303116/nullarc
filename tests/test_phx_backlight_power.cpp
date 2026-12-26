@@ -168,10 +168,61 @@ static void testTransientDimSleepWakeRestoresExactUnquantisedUserLevel() {
     check(s.activeBrightness() == 0, "sleep: power-off active is 0");
 
     Request on = s.power(true);
-    checkWrite(on, 637, "wake: restores the exact user target, not a PWM-quantised value");
+    checkZero(on, "wake: keeps the panel dark while waiting for the first frame");
+    check(s.wakePending(), "wake: first-frame hold is pending");
+    Request frame = s.firstFrameAfterWake();
+    checkWrite(frame, 637, "wake: first frame restores the exact user target, not a PWM-quantised value");
     check(s.activeBrightness() == 637, "wake: active is the user target");
-    check(!s.dimmed(), "wake: clear dim");
+    check(!s.dimmed() && !s.wakePending(), "wake: clear dim and pending hold");
     check(s.snapshot().restoreCount == 1, "wake: restore counted");
+}
+
+static void testSleepFadeNeverOverwritesUserTarget() {
+    PowerState s;
+    (void)s.adopt(768, true);
+
+    // AppleBacklightDisplay's fade channel goes to 1 then 0. Neither value is
+    // a persistent user request.
+    checkWrite(s.transientSet(1), 1, "fade: minimum fade step writes the active PWM only");
+    check(s.userBrightness() == 768, "fade: minimum fade step preserves the user target");
+    check(s.dimmed(), "fade: minimum fade step marks transient dim");
+    checkZero(s.transientSet(0), "fade: zero blank");
+    check(s.userBrightness() == 768, "fade: zero preserves the user target");
+
+    checkZero(s.power(false), "fade: power-off blanks");
+    checkZero(s.power(true), "fade: wake arms the dark hold");
+    checkWrite(s.firstFrameAfterWake(), 768, "fade: first wake frame restores 768, not the fade level 1");
+    check(s.activeBrightness() == 768, "fade: active returns to the persistent target");
+}
+
+static void testCancelledFadeRestoresWithoutPowerCycle() {
+    {
+        PowerState s;
+        (void)s.adopt(768, true);
+        // Fade begins, then the display sleep is interrupted before power(false).
+        checkWrite(s.transientSet(1), 1, "cancel: fade down");
+        checkWrite(s.power(true), 768, "cancel: repeated power-on while dimmed restores the user target");
+        check(s.activeBrightness() == 768 && !s.dimmed(), "cancel: panel is bright again");
+        check(s.snapshot().restoreCount == 1, "cancel: restore counted");
+    }
+    {
+        PowerState s;
+        (void)s.adopt(768, true);
+        checkZero(s.transientSet(0), "cancel: fade to dark");
+        checkWrite(s.transientSet(1), 1, "cancel: fade minimum after dark");
+        checkWrite(s.power(true), 768, "cancel: repeated power-on restores from active dim");
+        check(s.userBrightness() == 768, "cancel: user target untouched");
+    }
+    {
+        // A persistent linear user request of 1 is still a real user target.
+        PowerState s;
+        (void)s.adopt(768, true);
+        checkWrite(s.userSet(1), 1, "user level one: persistent write");
+        check(s.userBrightness() == 1, "user level one: adopted as target");
+        checkZero(s.power(false), "user level one: off");
+        checkZero(s.power(true), "user level one: wake hold");
+        checkWrite(s.firstFrameAfterWake(), 1, "user level one: wake restores 1");
+    }
 }
 
 static void testLateBrightnessDuringIdleDisplaySleep() {
@@ -180,13 +231,50 @@ static void testLateBrightnessDuringIdleDisplaySleep() {
 
     // The panel fades to 1 then 0. CoreDisplay can replay the full linear
     // brightness target after the framebuffer has gone to sleep.
-    checkWrite(s.userSet(1), 1, "idle: fade to minimum");
-    checkZero(s.userSet(0), "idle: fade to zero");
+    checkWrite(s.transientSet(1), 1, "idle: fade to minimum");
+    check(s.userBrightness() == 1024, "idle: fade did not overwrite the user target");
+    checkZero(s.transientSet(0), "idle: fade to zero");
     checkZero(s.power(false), "idle: framebuffer powers down");
-    checkNone(s.userSet(1024), "idle: late brightness must not relight the panel");
+    checkNone(s.userSet(1024), "idle: late persistent brightness updates the target while asleep");
+    check(s.userBrightness() == 1024, "idle: late persistent target remembered");
     checkNone(s.restore(), "idle: rebind waits for wake");
     check(!s.powered() && s.dimmed() && s.activeBrightness() == 0, "idle: panel stays dark");
-    checkWrite(s.power(true), 1024, "idle: wake restores the replayed target");
+    checkZero(s.power(true), "idle: wake arms the dark hold");
+    checkNone(s.userSet(1000), "idle: a user change while wake-pending waits for the first frame");
+    check(s.userBrightness() == 1000, "idle: user change while wake-pending is remembered");
+    check(s.activeBrightness() == 0, "idle: user change while wake-pending stays dark");
+    checkWrite(s.firstFrameAfterWake(), 1000, "idle: first frame restores the replayed target");
+}
+
+static void testWakeHoldAndTimeoutFallback() {
+    PowerState s;
+    (void)s.adopt(640, true);
+
+    checkZero(s.power(false), "wake hold: off");
+    checkZero(s.power(true), "wake hold: on stays dark");
+    check(s.wakePending(), "wake hold: pending");
+    checkNone(s.transientSet(1), "wake hold: fade cannot light the panel");
+    checkNone(s.userSet(500), "wake hold: persistent write waits for first frame");
+    check(s.userBrightness() == 500 && s.activeBrightness() == 0, "wake hold: target updated, active dark");
+    checkNone(s.restore(), "wake hold: rebind does not bypass the hold");
+    checkWrite(s.firstFrameAfterWake(), 500, "wake hold: first frame restores the updated target");
+    checkNone(s.firstFrameAfterWake(), "wake hold: second frame is a no-op");
+    check(s.snapshot().restoreCount == 1, "wake hold: one restore");
+
+    // The timeout path uses the same release; without it a dark hold is bounded.
+    checkZero(s.power(false), "timeout: off");
+    checkZero(s.power(true), "timeout: on stays dark");
+    checkWrite(s.firstFrameAfterWake(), 500, "timeout: bounded release restores the user target");
+    check(s.snapshot().restoreCount == 2, "timeout: counted restore");
+
+    // Re-sleeping while the hold is pending clears it and re-arms on the next wake.
+    checkZero(s.power(false), "pending: off");
+    checkZero(s.power(true), "pending: on");
+    check(s.wakePending(), "pending: armed");
+    checkZero(s.power(false), "pending: re-sleep clears the hold");
+    check(!s.wakePending(), "pending: hold cleared");
+    checkZero(s.power(true), "pending: next on re-arms the hold");
+    checkWrite(s.firstFrameAfterWake(), 500, "pending: next first frame restores");
 }
 
 static void testRepeatedSleepWakeCycles() {
@@ -196,7 +284,9 @@ static void testRepeatedSleepWakeCycles() {
     for (unsigned i = 0; i < 25; ++i) {
         checkZero(s.power(false), "cycles: each power-off blanks");
         check(s.userBrightness() == 511, "cycles: power-off never changes the user target");
-        checkWrite(s.power(true), 511, "cycles: every wake restores exactly");
+        checkZero(s.power(true), "cycles: every wake arms the dark hold");
+        check(s.wakePending(), "cycles: wake hold pending");
+        checkWrite(s.firstFrameAfterWake(), 511, "cycles: every first frame restores exactly");
         check(s.userBrightness() == 511, "cycles: wake never changes the user target");
         // An extra off/on while already in that state is a no-op (no re-save, no re-write).
         checkNone(s.power(true), "cycles: repeated on is idempotent");
@@ -216,7 +306,8 @@ static void testZeroWhileAsleepNeverClobbers() {
     check(s.userBrightness() == 700, "asleep: zero does not clobber the saved target");
     check(s.snapshot().suppressedZeroCount == 1, "asleep: suppression counted");
 
-    checkWrite(s.power(true), 700, "asleep: wake still restores the saved target");
+    checkZero(s.power(true), "asleep: wake arms the dark hold");
+    checkWrite(s.firstFrameAfterWake(), 700, "asleep: first frame restores the saved target");
 }
 
 static void testUserChangeWhileAsleepIsRememberedNotWritten() {
@@ -230,7 +321,8 @@ static void testUserChangeWhileAsleepIsRememberedNotWritten() {
     check(s.activeBrightness() == 0, "asleep: active stays dark while off");
     check(s.dimmed(), "asleep: still dimmed while off");
 
-    checkWrite(s.power(true), 900, "asleep: wake applies the remembered user change");
+    checkZero(s.power(true), "asleep: wake arms the dark hold");
+    checkWrite(s.firstFrameAfterWake(), 900, "asleep: first frame applies the remembered user change");
 }
 
 static void testModeSetAndRebindRestore() {
@@ -250,7 +342,9 @@ static void testModeSetAndRebindRestore() {
     checkNone(deferred, "rebind: while off the restore is deferred");
     check(s.userBrightness() == 723, "rebind: off restore keeps the target");
     check(s.activeBrightness() == 0, "rebind: off restore does not light the panel");
-    checkWrite(s.power(true), 723, "rebind: the next wake restores the target");
+    checkZero(s.power(true), "rebind: wake arms the dark hold");
+    checkNone(s.restore(), "rebind: deferred while the wake hold is pending");
+    checkWrite(s.firstFrameAfterWake(), 723, "rebind: the first wake frame restores the target");
 }
 
 static void testPowerIdempotenceAndCounters() {
@@ -264,7 +358,8 @@ static void testPowerIdempotenceAndCounters() {
     checkNone(s.power(false), "power: repeated off is a state no-op");
     // The repeated off does not re-save or re-write anything.
     check(s.snapshot().restoreCount == 0, "power: off does not count as a restore");
-    checkWrite(s.power(true), 300, "power: on restores");
+    checkZero(s.power(true), "power: on arms the wake dark hold");
+    checkWrite(s.firstFrameAfterWake(), 300, "power: first frame restores");
     check(s.snapshot().restoreCount == 1, "power: one restore");
     // Zero suppression is independent of power transitions.
     check(s.snapshot().suppressedZeroCount == 0, "power: power transitions do not suppress");
@@ -476,8 +571,10 @@ static void testWiringSource() {
     struct Site { const char *signature; const char *mutation; };
     const Site sites[] = {
         {"bool backlightSet(", "fBlPower.userSet("},
+        {"bool backlightSet(", "fBlPower.transientSet("},
         {"uint32_t backlightRestoreUser(const char *why)", "fBlPower.restore("},
         {"void displayPower(bool on)", "fBlPower.power("},
+        {"void backlightNotePresentedFrame(const char *why)", "fBlPower.firstFrameAfterWake("},
     };
     for (const Site &site : sites) {
         const std::string body = bodyOf(src, site.signature);
@@ -529,6 +626,41 @@ static void testWiringSource() {
     check(setDisplay.find("backlightRead(&fLevel)") == std::string::npos,
           "wire: display rebind never re-reads the PWM into the user parameter");
 
+    // Transient fade classification, wake dark hold and all frame-path hooks.
+    const std::string blSet = bodyOf(src, "bool backlightSet(");
+    check(blSet.find("persistent ? fBlPower.userSet(level) : fBlPower.transientSet(level)") != std::string::npos,
+          "wire: non-linear brightness is transient, linear channels are persistent");
+    const std::string paramSet = bodyOf(src, "bool doIntegerSet(");
+    check(paramSet.find("gIODisplayUsableLinearBrightnessKey") != std::string::npos,
+          "wire: usable-linear brightness is a persistent channel");
+    check(paramSet.find("backlightSet(value, isLinear, isLinear)") != std::string::npos,
+          "wire: brightness parameter classification wired into backlightSet");
+    const std::string displayPowerBody = bodyOf(src, "void displayPower(bool on)");
+    check(displayPowerBody.find("fBlPower.wakePending()") != std::string::npos,
+          "wire: displayPower mirrors wake hold");
+    check(displayPowerBody.find("kBlWakeTimeoutMs") != std::string::npos,
+          "wire: displayPower arms the bounded wake deadline");
+    const std::string vbl = bodyOf(src, "static void vblFire(");
+    check(vbl.find("maybeBacklightWakeTimeout()") != std::string::npos,
+          "wire: VBL worker checks the wake timeout");
+    const std::string note = bodyOf(src, "void backlightNotePresentedFrame(const char *why)");
+    check(note.find("fBlPower.firstFrameAfterWake()") < note.find("publishBacklightDiag(") &&
+          note.find("IOLockUnlock(fBlLock)") < note.find("publishBacklightDiag("),
+          "wire: first wake frame restores and publishes outside fBlLock");
+    check(countOccurrences(src, "backlightNotePresentedFrame(") >= 4,
+          "wire: scaled, zero-copy and CPU-copy wake frame hooks present");
+    const std::string scaled = bodyOf(src, "IOReturn zcHandOffScaledLocked(");
+    check(scaled.find("backlightNotePresentedFrame(\"hidpi\")") != std::string::npos,
+          "wire: scaled handoff confirms the first wake frame");
+    const std::string flip = bodyOf(src, "IOReturn zcFlip(");
+    check(flip.find("zcWaitCurrentLatched(50)") != std::string::npos &&
+          flip.find("backlightNotePresentedFrame(\"zero-copy\")") != std::string::npos,
+          "wire: zero-copy waits for its own latch before restoring backlight");
+    const std::string platform = bodyOf(src, "IOReturn callPlatformFunction(");
+    check(platform.find("PHX_FB_FN_WAKE_FRAME_PRESENTED") != std::string::npos &&
+          platform.find("backlightNotePresentedFrame(\"cpu-copy\")") != std::string::npos,
+          "wire: CPU copy path reports its fresh frame to the backlight hold");
+
     // XNU's sysctl_root() treats EAGAIN as "retry the handler"; no handler may return it.
     // Comments may name it (they document the rule); the compiled code must not.
     check(src.find("EAGAIN") == std::string::npos, "wire: no sysctl code returns/uses EAGAIN");
@@ -550,7 +682,10 @@ int main() {
     testBootBrightness();
     testUserSetSeparation();
     testTransientDimSleepWakeRestoresExactUnquantisedUserLevel();
+    testSleepFadeNeverOverwritesUserTarget();
+    testCancelledFadeRestoresWithoutPowerCycle();
     testLateBrightnessDuringIdleDisplaySleep();
+    testWakeHoldAndTimeoutFallback();
     testRepeatedSleepWakeCycles();
     testZeroWhileAsleepNeverClobbers();
     testUserChangeWhileAsleepIsRememberedNotWritten();
