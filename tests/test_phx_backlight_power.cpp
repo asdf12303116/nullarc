@@ -104,6 +104,26 @@ static void testAdoptionAndClamping() {
     }
 }
 
+static void testBootBrightness() {
+    using phx::backlight::bootLevel;
+    check(bootLevel(nullptr, 3) == 0, "boot: absent variable");
+    for (const char *s : {"", "0", "001", "-1", "1 ", "1x", "1025", "65536"})
+        check(bootLevel(reinterpret_cast<const uint8_t *>(s), std::strlen(s)) == 0, "boot: invalid level");
+    for (unsigned level = 1; level <= 1024; ++level) {
+        char value[5];
+        const int length = std::snprintf(value, sizeof value, "%u", level);
+        check(bootLevel(reinterpret_cast<const uint8_t *>(value), length) == level, "boot: NVRAM round trip");
+    }
+    PowerState s;
+    checkWrite(s.adopt(1024, true, 813), 813, "boot: replace firmware full duty");
+    checkWrite(s.restore(), 813, "boot: display bind publishes saved target");
+    checkNone(s.adopt(813, true, 813), "boot: matched panel needs no write");
+    checkNone(s.adopt(1024, true, 0), "boot: opt-out adopts PWM");
+    check(s.userBrightness() == 1024, "boot: opt-out keeps firmware level");
+    checkNone(s.adopt(0, false, 813), "boot: never drive an unreadable PWM");
+    check(s.userBrightness() == 512, "boot: keep safe unreadable fallback");
+}
+
 static void testUserSetSeparation() {
     PowerState s;
     (void)s.adopt(100, true);
@@ -152,6 +172,21 @@ static void testTransientDimSleepWakeRestoresExactUnquantisedUserLevel() {
     check(s.activeBrightness() == 637, "wake: active is the user target");
     check(!s.dimmed(), "wake: clear dim");
     check(s.snapshot().restoreCount == 1, "wake: restore counted");
+}
+
+static void testLateBrightnessDuringIdleDisplaySleep() {
+    PowerState s;
+    (void)s.adopt(1024, true);
+
+    // The panel fades to 1 then 0. CoreDisplay can replay the full linear
+    // brightness target after the framebuffer has gone to sleep.
+    checkWrite(s.userSet(1), 1, "idle: fade to minimum");
+    checkZero(s.userSet(0), "idle: fade to zero");
+    checkZero(s.power(false), "idle: framebuffer powers down");
+    checkNone(s.userSet(1024), "idle: late brightness must not relight the panel");
+    checkNone(s.restore(), "idle: rebind waits for wake");
+    check(!s.powered() && s.dimmed() && s.activeBrightness() == 0, "idle: panel stays dark");
+    checkWrite(s.power(true), 1024, "idle: wake restores the replayed target");
 }
 
 static void testRepeatedSleepWakeCycles() {
@@ -440,7 +475,7 @@ static void testWiringSource() {
     // Every state-machine mutation is serialised by fBlLock.
     struct Site { const char *signature; const char *mutation; };
     const Site sites[] = {
-        {"bool backlightSet(uint32_t level)", "fBlPower.userSet("},
+        {"bool backlightSet(", "fBlPower.userSet("},
         {"uint32_t backlightRestoreUser(const char *why)", "fBlPower.restore("},
         {"void displayPower(bool on)", "fBlPower.power("},
     };
@@ -457,10 +492,28 @@ static void testWiringSource() {
               "wire: publish happens after the lock is dropped");
     }
 
+    // Idle display sleep can arrive through IOService PM alone.
+    const std::string pm = bodyOf(src, "IOReturn setPowerState(");
+    const size_t lock = pm.find("IOLockLock(fZcLock)");
+    const size_t power = pm.find("displayPower(ordinal != 0)");
+    const size_t unlock = pm.find("IOLockUnlock(fZcLock)");
+    check(lock < power && power < unlock && unlock != std::string::npos,
+          "wire: setPowerState must drive display power under fZcLock");
+
     // Adoption at probe/attach also snapshots and publishes outside the lock.
     const std::string startBody = bodyOf(src, "bool PhxAMDFB::start(IOService *provider)");
     check(!startBody.empty(), "wire: start body found");
     check(startBody.find("fBlPower.adopt(") != std::string::npos, "wire: adoption wired into start");
+    check(startBody.find("fBlPower.adopt(bl, blReadable, fBlBootLevel)") < startBody.find("phxBacklightCreate(this)"),
+          "wire: apply boot target before parameter attachment");
+    const auto save = bodyOf(src, "static void saveBootBrightness(");
+    check(save.find("readBootBrightness(options) == initial") < save.find("setProperty(kBlVariable,"),
+          "wire: respect a manual edit or removal");
+    const auto shutdown = bodyOf(src, "void systemWillShutdown(");
+    const size_t forward = shutdown.find("IOFramebuffer::systemWillShutdown(specifier)");
+    check(countOccurrences(src, "saveBootBrightness(") == 2 && forward != std::string::npos &&
+          shutdown.find("saveBootBrightness(") < forward,
+          "wire: save only at shutdown and forward the notification");
     check(startBody.find("IOLockUnlock(fBlLock)") != std::string::npos, "wire: start unlocks the state");
     check(startBody.find("publishBacklightDiag(") != std::string::npos, "wire: start publishes the diagnostic");
 
@@ -494,8 +547,10 @@ static void testWiringSource() {
 
 int main() {
     testAdoptionAndClamping();
+    testBootBrightness();
     testUserSetSeparation();
     testTransientDimSleepWakeRestoresExactUnquantisedUserLevel();
+    testLateBrightnessDuringIdleDisplaySleep();
     testRepeatedSleepWakeCycles();
     testZeroWhileAsleepNeverClobbers();
     testUserChangeWhileAsleepIsRememberedNotWritten();

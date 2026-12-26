@@ -53,6 +53,18 @@ inline constexpr uint32_t kDefaultMinLevel = 1;
 // Safe non-zero adoption fallback (50 % of full scale).
 inline constexpr uint32_t kDefaultLevel = kDefaultMaxLevel / 2;
 
+// phxfb-brightness is opt-in and stores a decimal slider level. Zero means
+// missing or invalid here, so a bad variable can never blank the panel.
+inline uint32_t bootLevel(const uint8_t *data, unsigned length) {
+    if (!data || !length || length > 4 || data[0] == '0') return 0;
+    uint32_t level = 0;
+    for (unsigned i = 0; i < length; ++i) {
+        if (data[i] < '0' || data[i] > '9') return 0;
+        level = level * 10 + (data[i] - '0');
+    }
+    return level <= kDefaultMaxLevel ? level : 0;
+}
+
 // 16.16 fixed-point PWM duty fraction constants (0x10000 = 100 % duty).
 inline constexpr uint32_t kDutyFracFull = 0x10000u;
 // Anti-flicker minimum PWM duty floor for non-zero brightness levels:
@@ -191,15 +203,16 @@ public:
         init(minLevel, maxLevel, defaultLevel);
     }
 
-    // Probe/attach: adopt what the hardware is showing. An unreadable PWM or a
-    // reading of 0 (the panel was left blank) adopts the safe non-zero default
-    // instead of propagating black to the user target.
-    Request adopt(uint32_t hwLevel, bool readable) {
+    // A readable PWM can take a saved slider target at probe. Otherwise
+    // adopt the panel level with a non-zero fallback for dark or unreadable PWM.
+    Request adopt(uint32_t hwLevel, bool readable, uint32_t saved = 0) {
         initialized_ = true;
         ++adoptionCount_;
         Request r;
         uint32_t adopted = defaultLevel_;
-        if (!readable || hwLevel == 0) {
+        if (readable && saved >= minLevel_ && saved <= maxLevel_) {
+            adopted = saved;
+        } else if (!readable || hwLevel == 0) {
             ++fallbackAdoptionCount_;
         } else {
             adopted = clampLevel(hwLevel);
@@ -207,9 +220,7 @@ public:
         userBrightness_ = adopted;
         activeBrightness_ = readable ? adopted : 0;
         dimmed_ = activeBrightness_ == 0;
-        // A live, readable panel whose PWM differs from the adopted level (it
-        // probed dark, or the reading was clamped) is programmed to match so
-        // the user target and the panel agree from the first transition.
+        // Reconcile the PWM with the adopted target before publishing it.
         if (readable && powered_ && adopted != hwLevel) {
             r.action = Action::kWrite;
             r.level = adopted;

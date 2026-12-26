@@ -353,6 +353,33 @@ static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
 // to a safe non-zero level instead of propagating black.
 static constexpr uint32_t kBlMinUser = 1;
 static constexpr uint32_t kBlDefaultUser = kBlMax / 2;
+
+static constexpr const char *kBlVariable = "phxfb-brightness";
+
+static uint32_t readBootBrightness(IORegistryEntry *options) {
+    OSObject *property = options->copyProperty(kBlVariable);
+    const auto *data = OSDynamicCast(OSData, property);
+    const uint32_t level = data ? phx::backlight::bootLevel(
+        static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength()) : 0;
+    OSSafeReleaseNULL(property);
+    return level;
+}
+
+// A deletion or manual edit during this boot takes precedence.
+static void saveBootBrightness(uint32_t initial, uint32_t level) {
+    if (!initial || !level || level > kBlMax || level == initial) return;
+    IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!options) return;
+    if (readBootBrightness(options) == initial) {
+        char value[5];
+        const int length = snprintf(value, sizeof value, "%u", level);
+        const bool ok = length > 0 && static_cast<unsigned>(length) < sizeof value &&
+            options->setProperty(kBlVariable, value, static_cast<unsigned>(length));
+        PFBLOG("backlight: shutdown target %u, NVRAM write %s", level, ok ? "accepted" : "failed");
+    }
+    options->release();
+}
+
 // Perceptual Gamma-2.2 PWM backlight curve toggle: 1 = Gamma-2.2 (default), 0 = legacy linear rollback.
 // Boot-arg `-phxbllinear` forces linear from boot; sysctl `debug.phxfb_bl_gamma=0|1` toggles live.
 static int gPhxBlGamma = 1;
@@ -469,6 +496,8 @@ class PhxAMDFB : public IOFramebuffer {
     // setProperty() is never called while fBlLock is held.
     IOLock *fBlLock = nullptr;
     phx::backlight::PowerState fBlPower{kBlMinUser, kBlMax, kBlDefaultUser};
+    uint32_t fBlBootLevel = 0;
+    uint32_t fBlLastLinear = 0;
     unsigned fAliasTries = 0;    // mapping/pixel verification attempts
     unsigned fAliasWaits = 0;    // metadata waits do not spend verification attempts
     static constexpr unsigned kAliasVerifyLimit = phx780m::kAliasVerifyLimit;
@@ -3087,15 +3116,24 @@ public:
         }
         return true;
     }
-    bool backlightSet(uint32_t level) {
+    bool backlightSet(uint32_t level, bool linear) {
         if (!fBlLock) return false;
         IOLockLock(fBlLock);
         const phx::backlight::Request r = fBlPower.userSet(level);
         const bool ok = applyBacklightLocked(r);
+        // Only the linear slider channel is suitable for the next boot.
+        // AppleBacklightDisplay also sends brightness=1/0 on idle and 255 on rebind.
+        if (ok && linear && level && level <= kBlMax && fBlPower.powered())
+            __atomic_store_n(&fBlLastLinear, level, __ATOMIC_RELEASE);
         const phx::backlight::Diag d = snapshotBacklightLocked();
         IOLockUnlock(fBlLock);
         publishBacklightDiag(d);
         return ok;
+    }
+    // Save once on an orderly shutdown, outside both display locks.
+    void systemWillShutdown(IOOptionBits specifier) override {
+        saveBootBrightness(fBlBootLevel, __atomic_load_n(&fBlLastLinear, __ATOMIC_ACQUIRE));
+        IOFramebuffer::systemWillShutdown(specifier);
     }
     // Controller enable / mode-set / display rebind: re-program the saved user target. Returns the persistent
     // target so the parameter handler can publish it even when a transient dim last moved the active level.
@@ -3270,8 +3308,8 @@ public:
     // the gate off, so an old terminal result must not survive sleep/wake (or
     // a repeated/cancelled wake) through the copy window.  This advances the
     // gate-off generation and clears the retained HOME address, but leaves
-    // arming, leases and scanout untouched.  Callers (displayPower,
-    // setPowerState) already hold fZcLock, so this must not re-lock it.
+    // arming, leases and scanout untouched.  displayPower already holds
+    // fZcLock, so this must not re-lock it.
     void zcNotePowerTransitionLocked() { zcInvalidateDisableProofLocked(); }
 
     IOReturn zcDisableImmediate() { return zcDisableRequest(); }
@@ -4274,24 +4312,12 @@ public:
             }
             if (phxAccelIopAsyncReady()) (void)phxAccelIopAsyncDrainAll();
         }
-        // System sleep is display sleep for the frame path: recorded before HOME under the
-        // same domain the producer uses, so a frame racing the transition is dropped under
-        // the asleep counter rather than as a latch failure.
+        // Idle display sleep can arrive here without a power attribute callback.
+        // Gate the backlight with scanout so a late linear-brightness write
+        // updates the wake target without relighting the sleeping panel.
         if (fZcLock) IOLockLock(fZcLock);
-        fDisplayAsleep = ordinal == 0;
-        // A system sleep or wake revokes the exported disable proof for the
-        // same reason as displayPower(), including while the gate is off.  The
-        // domain is already held here, so take the locked entry.
-        zcNotePowerTransitionLocked();
         hiDpiPower(ordinal != 0);
-        if (ordinal == 0) {
-            // curDisableImmediate() takes fZcLock itself: call the already-owned variant
-            // instead, or system sleep deadlocks on the non-recursive lock. The converted image
-            // survives sleep; only visibility is cleared, so wake can reprogram immediately.
-            fCurVisible = false;
-            curDisableOwned();
-            (void)zcHomeLocked(true, phx::dcnzc::kHomeReasonSleep);
-        }
+        displayPower(ordinal != 0);
         if (fZcLock) IOLockUnlock(fZcLock);
         if (ordinal != 0 && fPowerStateAsyncHeld) {
             phxAccelIopAsyncResumeAll();
@@ -4693,7 +4719,7 @@ public:
         setProperty("PhxDark", fFB->backlightDark());
         if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey
             && paramName != gIODisplayUsableLinearBrightnessKey) return false;
-        if (!fFB->backlightSet(value)) return false;
+        if (!fFB->backlightSet(value, paramName == gIODisplayLinearBrightnessKey)) return false;
         // fLevel is the persistent user target: a transient 0 dims the panel but does not change it.
         fLevel = fFB->backlightUserLevel();
         return true;
@@ -4875,22 +4901,27 @@ bool PhxAMDFB::start(IOService *provider)
     uint32_t bl = 0;
     const bool blReadable = backlightRead(&bl);
     const bool blDisabled = PE_parse_boot_argn("-phxbloff", arg, sizeof arg);
-    // Item #38: adopt the live PWM level into the user target before the handler exists, so every later
-    // transition restores the user's level rather than a quantised/dim reading. An unreadable or dark PWM
-    // adopts the safe non-zero default; the write that reconciles a clamped/dark reading is suppressed
-    // under -phxbloff. The diagnostic snapshot is copied here and published after fBlLock is dropped.
+    // Seed the user target before the parameter handler publishes it to loginwindow.
+    // Without an explicit setting, adopt the live PWM as usual.
     fBlLock = IOLockAlloc();
     if (!fBlLock) PFBLOG("backlight: state lock unavailable, no brightness control");
     if (fBlLock) {
+        if (blReadable && !blDisabled) {
+            if (auto *options = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+                fBlBootLevel = readBootBrightness(options);
+                options->release();
+            }
+        }
         IOLockLock(fBlLock);
-        phx::backlight::Request adoptReq = fBlPower.adopt(bl, blReadable);
+        phx::backlight::Request adoptReq = fBlPower.adopt(bl, blReadable, fBlBootLevel);
         if (blDisabled) adoptReq = phx::backlight::Request{};
         (void)applyBacklightLocked(adoptReq);
         const phx::backlight::Diag d = snapshotBacklightLocked();
         IOLockUnlock(fBlLock);
         publishBacklightDiag(d);
-        PFBLOG("backlight: adopted user %u (readable %d, fallback %u)", d.userBrightness,
-               blReadable ? 1 : 0, d.fallbackAdoptionCount);
+        setProperty("PhxFBBacklightBootLevel", fBlBootLevel, 32);
+        PFBLOG("backlight: adopted user %u (readable %d, fallback %u, NVRAM %u)", d.userBrightness,
+               blReadable ? 1 : 0, d.fallbackAdoptionCount, fBlBootLevel);
     }
     if (blDisabled) PFBLOG("backlight: -phxbloff, no brightness control");
     else if (!fBlLock) PFBLOG("backlight: state lock unavailable, no brightness control");
