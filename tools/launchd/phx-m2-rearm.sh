@@ -20,6 +20,7 @@ CONF="${PHX_REARM_CONF:-/Library/Preferences/local.nullarc.conf}"
 GLOBAL_OFF="${PHX_REARM_GLOBAL_OFF:-/Users/Shared/gpu/phx-off}"
 BOOT_OFF="${PHX_REARM_BOOT_OFF:-/Users/Shared/gpu/phxboot-off}"
 ZC_OFF="${PHX_REARM_ZC_OFF:-/Users/Shared/gpu/phxzc-off}"
+M2_RETRY_MARK="${PHX_REARM_M2_RETRY_MARK:-/Users/Shared/gpu/phxboot-m2.retry}"
 PHXBOOT_MARK="${PHX_REARM_PHXBOOT_MARK:-/var/db/phxboot.pending}"
 ZC_MARK="${PHX_REARM_ZC_MARK:-/var/db/phxzc.pending}"
 LOG="${PHX_REARM_LOG:-/var/log/phx-m2-rearm.log}"
@@ -377,10 +378,15 @@ if opted_in && "$NVRAM_BIN" IONVRAM-FORCESYNCNOW-PROPERTY=phxfb && sync &&
     readback="$("$NVRAM_BIN" phxfb-boot 2>/dev/null)" &&
     printf '%s' "$readback" | grep -Eq '^phxfb-boot[[:space:]]+1$' && opted_in; then
     log "M2 REARM OK: phxfb-boot=1 committed (iop_ok=$(sget debug.nvaccel_iop_ok) zc=$(sget debug.phxfb_zerocopy) zc_flips=$(sget debug.phxfb_zc_flips) main=$main_before)"
+    if [ -e "$M2_RETRY_MARK" ]; then
+        rm -f "$M2_RETRY_MARK" 2>/dev/null || true
+        log "M2 auto-retry succeeded; cleared $M2_RETRY_MARK"
+    fi
     exit 0
 fi
 
 log "ERROR: M2 commit not verified, disarming"
+rm -f "$M2_RETRY_MARK" 2>/dev/null || true
 "$NVRAM_BIN" -d phxfb-boot
 "$NVRAM_BIN" IONVRAM-FORCESYNCNOW-PROPERTY=phxfb
 sync

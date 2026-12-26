@@ -864,7 +864,15 @@ elif "--pm-ready" not in sys.argv:
 if [ "$1" = -n ]; then echo 0; else echo "$2" >>"$CALLS"; fi''')
         nvram = self.fake_command("nvram", '''
 echo "nvram $*" >>"$CALLS"
-if [ "$1" = phxfb-boot ]; then echo "$READBACK" >&2; exit 1; fi''')
+if [ "$1" = phxfb-boot ]; then
+    if [ -f "$NVRAM_STATE" ]; then cat "$NVRAM_STATE"; exit 0; fi
+    echo "$READBACK" >&2; exit 1
+fi
+if [ "$1" = phxfb-boot=1 ]; then
+    [ "$ARM_ALLOW" = "1" ] && printf 'phxfb-boot\\t1\\n' >"$NVRAM_STATE"
+    exit 0
+fi
+if [ "$1" = -d ]; then rm -f "$NVRAM_STATE"; exit 0; fi''')
         env = dict(os.environ, CALLS=str(record), NULLARC_GPU_DIR=str(self.tmp), NULLARC_VAR_DB=str(self.tmp),
                    NULLARC_APP_DIR=str(self.tmp), NULLARC_BOOT_CONF=str(conf), NULLARC_BOOT_LOG=str(self.tmp / "log"),
                    NULLARC_V2_GATE=str(gate), NULLARC_STARTUP_PY=str(startup), NULLARC_PYTHON_BIN=sys.executable,
@@ -873,21 +881,34 @@ if [ "$1" = phxfb-boot ]; then echo "$READBACK" >&2; exit 1; fi''')
                    NULLARC_SYNC_BIN=self.fake_command("sync", 'echo sync >>"$CALLS"'),
                    NULLARC_IOREG_BIN=self.fake_command("ioreg", 'echo "class $PANEL"'),
                    NULLARC_SHUTDOWN_BIN=self.fake_command("shutdown", 'echo "reboot $*" >>"$CALLS"'))
+        retry = self.tmp / "phxboot-m2.retry"
+        nvram_state = self.tmp / "nvram-state"
 
         def run(rc=76, console="root", panel="PhxAMDFB", readback="not found", desktop="m2", dry="0", scaled="1"):
             flag.touch()
             record.write_text("")
             case = dict(env, START_RC=str(rc), CONSOLE=console, PANEL=panel, READBACK=readback,
-                        DESKTOP=desktop, NULLARC_BOOT_DRY_RUN=dry, SCALED=scaled)
+                        DESKTOP=desktop, NULLARC_BOOT_DRY_RUN=dry, SCALED=scaled,
+                        ARM_ALLOW="0", NVRAM_STATE=str(nvram_state))
             result = subprocess.run(["/bin/bash", str(script)], env=case, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0 if dry == "1" else rc, result.stdout + result.stderr)
             return record.read_text().splitlines()
 
-        self.assertEqual(run(), ["debug.phxfb_zerocopy=0", "debug.nvaccel_iop_flip=0", "debug.phxagdc=0",
-                                 "nvram -d phxfb-boot", "nvram IONVRAM-FORCESYNCNOW-PROPERTY=phxfb", "sync",
-                                 "nvram phxfb-boot", "reboot -r now"])
+        fail_calls = ["debug.phxfb_zerocopy=0", "debug.nvaccel_iop_flip=0", "debug.phxagdc=0",
+                      "nvram -d phxfb-boot", "nvram IONVRAM-FORCESYNCNOW-PROPERTY=phxfb", "sync",
+                      "nvram phxfb-boot", "reboot -r now"]
+        # First failure keeps auto-renew and schedules exactly one automatic retry.
+        self.assertEqual(run(), fail_calls)
+        self.assertTrue(flag.exists())
+        self.assertTrue(retry.exists())
+        self.assertEqual(run(), fail_calls)
         self.assertFalse(flag.exists())
+        self.assertFalse(retry.exists())
+        nvram_state.unlink(missing_ok=True)
         self.assertNotIn("reboot -r now", run(readback="permission denied"))
+        retry.unlink(missing_ok=True)
+        flag.unlink(missing_ok=True)
+        nvram_state.unlink(missing_ok=True)
         self.assertEqual(run(rc=75), [])
         self.assertEqual(run(dry="1"), [])
         self.assertEqual(run(panel="IONDRVFramebuffer"), [])
@@ -896,11 +917,49 @@ if [ "$1" = phxfb-boot ]; then echo "$READBACK" >&2; exit 1; fi''')
         self.assertEqual(run(rc=0, desktop="firmware"), ["power-tune", "vcn"])
         self.assertEqual(run(rc=0), ["debug.phxfb_drr=1", "power-tune", "vcn", "zerocopy"])
         off = self.tmp / "phxzc-off"
+        auto = self.tmp / "phxzc-auto"
+        guard = self.tmp / "phxzc.pending"
+        # Manual kill switch (no paired auto marker) remains persistent.
         off.touch()
         self.assertEqual(run(rc=0, scaled="0"), ["debug.phxfb_drr=1", "power-tune", "vcn"])
-        off.unlink()
+        self.assertTrue(off.exists())
+        # A paired transient watchdog trip is cleared once before phase 1.
+        auto.touch()
+        self.assertEqual(run(rc=0, scaled="1"), ["sync", "debug.phxfb_drr=1", "power-tune", "vcn", "zerocopy"])
+        self.assertFalse(off.exists())
+        self.assertTrue(auto.exists())
+        auto.unlink(missing_ok=True)
+        off.unlink(missing_ok=True)
+        guard.unlink(missing_ok=True)
         gate.write_text("invalid")
         self.assertEqual(run(rc=0, scaled="0"), [])
+
+        # After the first M2 failure, a healthy firmware boot arms one retry for the next boot.
+        gate.write_text(f"PHX_V2_GATE_TOOL={startup}\nPHX_V2_GATE_CONFIG={config}\n")
+        flag.touch()
+        retry.touch()
+        nvram_state.unlink(missing_ok=True)
+        record.write_text("")
+        case = dict(env, START_RC="0", CONSOLE="root", PANEL="IONDRVFramebuffer",
+                    READBACK="not found", DESKTOP="firmware", NULLARC_BOOT_DRY_RUN="0",
+                    SCALED="1", ARM_ALLOW="1", NVRAM_STATE=str(nvram_state))
+        result = subprocess.run(["/bin/bash", str(script)], env=case, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = record.read_text().splitlines()
+        self.assertIn("nvram phxfb-boot=1", calls)
+        self.assertIn("nvram IONVRAM-FORCESYNCNOW-PROPERTY=phxfb", calls)
+        self.assertEqual(nvram_state.read_text(), "phxfb-boot\t1\n")
+        self.assertTrue(retry.exists())
+        self.assertIn("M2 auto-retry: firmware desktop healthy", (self.tmp / "log").read_text())
+        # On an M2 boot (PhxAMDFB present), the same marker must not pre-arm NVRAM.
+        nvram_state.unlink(missing_ok=True)
+        record.write_text("")
+        for phase in ("power-tune", "vcn", "zerocopy"):
+            self.fake_command(f"phx-{phase}.sh", f'echo {phase} >>"$CALLS"')
+        case.update(PANEL="PhxAMDFB", DESKTOP="m2", SCALED="1", ARM_ALLOW="1")
+        result = subprocess.run(["/bin/bash", str(script)], env=case, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("nvram phxfb-boot=1", record.read_text().splitlines())
 
     def test_rearm_requires_uninterrupted_session_even_with_static_desktop(self) -> None:
         marker = self.tmp / "phxboot-m2"

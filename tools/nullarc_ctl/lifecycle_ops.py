@@ -181,6 +181,7 @@ def render_orchestrator_script() -> str:
 #   - Global kill switch:        /Users/Shared/gpu/phx-off
 #   - Startup kill switch/mark:  /Users/Shared/gpu/phxboot-off, /var/db/phxboot.pending
 #   - Zero-copy kill switch/mark:/Users/Shared/gpu/phxzc-off, /var/db/phxzc.pending
+#     (paired /Users/Shared/gpu/phxzc-auto marks a transient watchdog trip retried once)
 #   - Power-tune kill switch:    /Users/Shared/gpu/phxpm-off, /var/db/phxgfxoff.pending
 #   - VCN kill switch/mark:      /Users/Shared/gpu/phxvcn-off, /var/db/phxvcn.pending
 #   - Declarative config:        /Library/Preferences/local.nullarc.conf (never sourced)
@@ -203,6 +204,8 @@ STARTUP_PY="${NULLARC_STARTUP_PY:-/Users/Shared/phx-v2/startup/phx_v2_startup.py
 V2_GATE="${NULLARC_V2_GATE:-/Users/Shared/phx-v2/startup/pm-gate.conf}"
 GPU_DIR="${NULLARC_GPU_DIR:-/Users/Shared/gpu}"
 VAR_DB="${NULLARC_VAR_DB:-/var/db}"
+ZC_AUTO_MARK="${NULLARC_ZC_AUTO_MARK:-$GPU_DIR/phxzc-auto}"
+M2_RETRY_MARK="${NULLARC_M2_RETRY_MARK:-$GPU_DIR/phxboot-m2.retry}"
 
 # Defaults (overridden safely by key=value parsing of $CONF)
 STARTUP_ENABLE=1
@@ -351,8 +354,16 @@ m2_fail() {
     [ "$DRY_RUN" = 0 ] && [ ! -e "$GPU_DIR/phx-off" ] && [ ! -e "$GPU_DIR/phxboot-off" ] || return 1
     "$IOREG_BIN" -rc PhxAMDFB -d0 2>/dev/null | grep -q 'class PhxAMDFB' || return 1
     prelogin || { log "console is active or unknown: skipping automatic recovery"; return 1; }
-    log "M2 handoff failed: disarming before firmware recovery"
-    rm -f "$GPU_DIR/phxboot-m2" || return 1
+    if [ -e "$M2_RETRY_MARK" ]; then
+        log "M2 handoff failed again: disarming before firmware recovery"
+        rm -f "$GPU_DIR/phxboot-m2" "$M2_RETRY_MARK" || return 1
+    elif [ -e "$GPU_DIR/phxboot-m2" ]; then
+        log "M2 handoff failed: scheduling one automatic retry after firmware recovery"
+        : > "$M2_RETRY_MARK" || return 1
+    else
+        log "M2 handoff failed: disarming before firmware recovery"
+        rm -f "$GPU_DIR/phxboot-m2" "$M2_RETRY_MARK" || return 1
+    fi
     "$SYSCTL_BIN" -w debug.phxfb_zerocopy=0 >/dev/null 2>&1 || true
     "$SYSCTL_BIN" -w debug.nvaccel_iop_flip=0 >/dev/null 2>&1 || true
     "$SYSCTL_BIN" -w debug.phxagdc=0 >/dev/null 2>&1 || log "AGDC disable failed"
@@ -364,10 +375,38 @@ m2_fail() {
         log "cannot confirm phxfb-boot is absent: suppressing reboot"
         return 1
     fi
-    [ ! -e "$GPU_DIR/phxboot-m2" ] && [ ! -e "$GPU_DIR/phx-off" ] && [ ! -e "$GPU_DIR/phxboot-off" ] || return 1
+    [ ! -e "$GPU_DIR/phx-off" ] && [ ! -e "$GPU_DIR/phxboot-off" ] || return 1
     prelogin || return 1
-    log "M2 disarmed: rebooting to firmware"
+    if [ -e "$M2_RETRY_MARK" ]; then
+        log "M2 retry armed: rebooting to firmware recovery"
+    else
+        log "M2 disarmed: rebooting to firmware"
+    fi
     "$SHUTDOWN_BIN" -r now
+}
+
+# After a first M2 failure the orchestrator boots a clean firmware desktop. Arm
+# phxfb-boot=1 once for the next boot so that next reboot automatically retries M2;
+# the healthy M2 re-arm daemon clears the retry marker on success. PhxAMDFB being
+# absent distinguishes this firmware boot from the M2 retry boot itself.
+arm_m2_retry() {
+    [ "$DRY_RUN" = 0 ] || return 0
+    [ ! -e "$GPU_DIR/phx-off" ] && [ ! -e "$GPU_DIR/phxboot-off" ] || return 0
+    [ -e "$M2_RETRY_MARK" ] && [ -e "$GPU_DIR/phxboot-m2" ] || return 0
+    "$IOREG_BIN" -rc PhxAMDFB -d0 2>/dev/null | grep -q 'class PhxAMDFB' && return 0
+    if "$NVRAM_BIN" phxfb-boot 2>/dev/null | grep -Eq '^phxfb-boot[[:space:]]+1$'; then
+        log "M2 auto-retry already armed (phxfb-boot=1)"
+        return 0
+    fi
+    if "$NVRAM_BIN" phxfb-boot=1 >/dev/null 2>&1 &&
+       "$NVRAM_BIN" IONVRAM-FORCESYNCNOW-PROPERTY=phxfb >/dev/null 2>&1 &&
+       "$SYNC_BIN" >/dev/null 2>&1 &&
+       "$NVRAM_BIN" phxfb-boot 2>/dev/null | grep -Eq '^phxfb-boot[[:space:]]+1$'; then
+        log "M2 auto-retry: firmware desktop healthy; armed phxfb-boot=1 for next boot"
+    else
+        "$NVRAM_BIN" -d phxfb-boot >/dev/null 2>&1 || true
+        log "WARN: M2 auto-retry NVRAM arm failed; leaving retry marker for next boot"
+    fi
 }
 
 run_phase() {
@@ -391,6 +430,19 @@ fi
 if [ "$(sget kern.safeboot)" = "1" ]; then
     log "safe boot detected: exiting"
     exit 0
+fi
+
+# Clear one transient watchdog kill switch on the next clean reboot. A manual
+# phxzc-off without the paired phxzc-auto marker remains persistent. This must
+# happen before phase 1 so M2 scaled scanout can use zero-copy on the retry boot.
+if [ -e "$GPU_DIR/phxzc-off" ] && [ -e "$ZC_AUTO_MARK" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY_RUN: would clear transient zero-copy kill switch for one auto-retry"
+    else
+        rm -f "$GPU_DIR/phxzc-off" || true
+        "$SYNC_BIN" >/dev/null 2>&1 || true
+        log "zero-copy: cleared transient watchdog kill switch for one auto-retry"
+    fi
 fi
 
 # Phase 1: PhxBringup v2 startup
@@ -422,6 +474,7 @@ if [ "$STARTUP_ENABLE" = "1" ] && [ ! -e "$GPU_DIR/phxboot-off" ]; then
         fi
         exit "$rc"
     fi
+    arm_m2_retry
 else
     log "phase 1 (v2-startup) disabled or phxboot-off active"
 fi
@@ -479,7 +532,7 @@ if [ "$ZEROCOPY_ENABLE" = "1" ] && [ ! -e "$GPU_DIR/phxzc-off" ]; then
     if [ -e "$VAR_DB/phxzc.pending" ]; then
         log "ERROR: crash-loop marker $VAR_DB/phxzc.pending present; skipping zero-copy"
     elif [ -x "$APP_DIR/phx-zerocopy.sh" ]; then
-        PHX_ZC_DRY_RUN="$DRY_RUN" run_phase "zerocopy" "$APP_DIR/phx-zerocopy.sh"
+        PHX_ZC_DRY_RUN="$DRY_RUN" PHX_ZC_AUTO_MARK="$ZC_AUTO_MARK" run_phase "zerocopy" "$APP_DIR/phx-zerocopy.sh"
     fi
 else
     log "phase 4 (zerocopy) disabled or phxzc-off active"

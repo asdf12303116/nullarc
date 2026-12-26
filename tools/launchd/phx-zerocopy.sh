@@ -17,6 +17,11 @@
 set -u
 
 KILL_SWITCH="${PHX_ZC_OFF:-/Users/Shared/gpu/phxzc-off}"
+# Transient watchdog trips get one automatic retry after the next reboot. The auto marker
+# distinguishes that retry from a persistent manual phxzc-off; it is cleared only after a
+# stable zero-copy run, and a second consecutive trip escalates to a persistent kill switch.
+ZC_AUTO_MARK="${PHX_ZC_AUTO_MARK:-/Users/Shared/gpu/phxzc-auto}"
+AUTO_CLEAR_S="${PHX_ZC_AUTO_CLEAR_S:-60}"
 # Layer-3 async zero-copy has its own kill switch so it can be dropped alone, keeping sync zero-copy.
 ASYNC_KILL_SWITCH="${PHX_ZC_ASYNC_OFF:-/Users/Shared/gpu/phxzc-async-off}"
 # Hardware cursor has its own kill switch so it can be dropped alone, keeping zero-copy running.
@@ -99,6 +104,22 @@ disable_zerocopy() {
     if "$SYSCTL_BIN" -n debug.phxfb_hwcursor >/dev/null 2>&1; then
         sset debug.phxfb_hwcursor 0 || true
     fi
+}
+
+record_zerocopy_trip() {
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY_RUN: zero-copy fault marker handling (auto=$ZC_AUTO_MARK off=$KILL_SWITCH)"
+        return 0
+    fi
+    if [ -e "$ZC_AUTO_MARK" ]; then
+        log "INFO: repeated zero-copy fault; keeping persistent kill switch and clearing auto-retry"
+        rm -f "$ZC_AUTO_MARK"
+    else
+        touch "$ZC_AUTO_MARK"
+        log "INFO: first zero-copy fault; kill switch will auto-clear once after reboot"
+    fi
+    touch "$KILL_SWITCH"
+    sync
 }
 
 count_ws_reports() {
@@ -281,6 +302,7 @@ fi
 # ---- enable + guard window ----
 ws_before="$("$PGREP_BIN" -x WindowServer 2>/dev/null | head -n1 || echo 0)"; ws_before="${ws_before:-0}"
 ips_before="$(count_ws_reports)"
+enabled_at=$SECONDS
 touch "$ZC_MARK"
 [ "$DRY_RUN" = "1" ] || sync
 
@@ -314,11 +336,10 @@ while :; do
     is_int "$hang_now" && is_int "$hang_before" && [ "$hang_now" -gt "$hang_before" ] && trip="$trip hang=$hang_before->$hang_now"
     is_int "$uma_now" && is_int "$uma_before" && [ "$uma_now" -gt "$uma_before" ] && trip="$trip uma=$uma_before->$uma_now"
     if [ -n "$trip" ]; then
-        log "ERROR: guard tripped ($trip); reverting 0/0/0 and writing kill switch"
+        log "ERROR: guard tripped ($trip); reverting 0/0/0 and recording kill switch"
         disable_zerocopy
-        touch "$KILL_SWITCH"
+        record_zerocopy_trip
         rm -f "$ZC_MARK"
-        [ "$DRY_RUN" = "1" ] || sync
         exit 1
     fi
     [ "$gwaited" -ge "$GUARD_S" ] && break
@@ -331,11 +352,10 @@ if [ "$DRY_RUN" != "1" ]; then
     s_iop="$(sget debug.nvaccel_iop_flip)"
     s_zc="$(sget debug.phxfb_zerocopy)"
     if [ "$s_surf" != "1" ] || [ "$s_iop" != "1" ] || [ "$s_zc" != "1" ]; then
-        log "ERROR: readback not 1/1/1 (surfshare=$s_surf iop_flip=$s_iop zerocopy=$s_zc); reverting and writing kill switch"
+        log "ERROR: readback not 1/1/1 (surfshare=$s_surf iop_flip=$s_iop zerocopy=$s_zc); reverting and recording kill switch"
         disable_zerocopy
-        touch "$KILL_SWITCH"
+        record_zerocopy_trip
         rm -f "$ZC_MARK"
-        sync
         exit 1
     fi
 fi
@@ -403,6 +423,15 @@ while :; do
         log "stop requested: zero-copy left enabled, exiting cleanly"
         exit 0
     fi
+    if [ -e "$ZC_AUTO_MARK" ] && [ "$((SECONDS - enabled_at))" -ge "$AUTO_CLEAR_S" ]; then
+        if [ "$DRY_RUN" = "1" ]; then
+            log "DRY_RUN: zero-copy stable for ${AUTO_CLEAR_S}s; would clear auto-retry marker"
+        else
+            rm -f "$ZC_AUTO_MARK"
+            sync
+            log "AUTO-RETRY COMMITTED: zero-copy stable for ${AUTO_CLEAR_S}s; cleared $ZC_AUTO_MARK"
+        fi
+    fi
     if [ -e "$KILL_SWITCH" ]; then
         disable_zerocopy
         log "kill switch appeared during watch: zero-copy disabled"
@@ -426,10 +455,9 @@ while :; do
     is_int "$uma_now" && is_int "$uma_before" && [ "$uma_now" -gt "$uma_before" ] && trip="$trip uma=$uma_before->$uma_now"
     is_int "$ips_now" && [ "$((ips_now - ips_before))" -ge 2 ] && trip="$trip wsreports=+$((ips_now - ips_before))"
     if [ -n "$trip" ]; then
-        log "ERROR: runtime watchdog tripped ($trip); reverting 0/0/0 and writing kill switch"
+        log "ERROR: runtime watchdog tripped ($trip); reverting 0/0/0 and recording kill switch"
         disable_zerocopy
-        touch "$KILL_SWITCH"
-        [ "$DRY_RUN" = "1" ] || sync
+        record_zerocopy_trip
         exit 1
     fi
 done
