@@ -39,7 +39,8 @@ The complete hardware surface of the kext:
 | PCI config read | `0:0:0` offset `0x64` (NB_SMN_DATA) | read | same `IOLock`, same transaction |
 | RDMSR | `0xC0010299` `MSR_AMD_RAPL_POWER_UNIT` | read | none needed (read-only MSR) |
 | RDMSR | `0xC001029B` `MSR_AMD_PKG_ENERGY_STATUS` | read | none needed (read-only MSR) |
-| ACPI method | `\_SB.GZFD.WMAE(0, 0x11, {TYP,0,3,4})` | read-only getter branch (`EC0.FA1S`/`FA2S`) | dedicated 2 s fan workloop timer |
+| ACPI method | `\_SB.GZFD.WMAE(0, 0x11, {TYP,0,3,4})` | read-only getter branch (`EC0.FA1S`/`FA2S`) | dedicated 2 s fan workloop timer (first backend) |
+| I/O ports | ITE IT5571 SIO `0x4E/0x4F` + I2EC `0x2E/0x2F`, `0x10/0x11/0x12` | read-only tachometer XRAM `0x181E..0x1821`, chip ID `0x5571` | dedicated 2 s fan workloop timer (21J2 fallback when WMAE fails) |
 
 * There is **no WRMSR anywhere in the image**. `src/smcphx/build.sh` refuses to ship a binary
   whose disassembly contains the `wrmsr` mnemonic, and refuses a source tree that names it.
@@ -76,7 +77,7 @@ because VirtualSMC's `KeyStorage` must stay sorted and `addKey()` appends:
 
 | Key | Type | Bytes | Source | Scale |
 |---|---|---|---|---|
-| `F0Ac`, `F1Ac` | `fpe2` | 2, big-endian | ACPI `GZFD.WMAE` getter (`EC0.FA1S`/`FA2S`) | `rpm << 2` |
+| `F0Ac`, `F1Ac` | `fpe2` | 2, big-endian | GZFD.WMAE getter (`EC0.FA1S`/`FA2S`) or ITE IT5571 tachometer | `rpm << 2` |
 | `F0ID`, `F1ID` | `{fds` | 16 | static `FanTypeDescStruct` (`CPU Fan` / `System Fan`) | — |
 | `F0Md`, `F1Md` | `ui8 ` | 1 | static `0` (automatic; no fan-control path) | — |
 | `F0Mn`, `F0Mx`, `F0Sf`, `F0Tg` (and `F1*`) | `fpe2` | 2, big-endian | static `0` (min/max/safe/target not exposed by EC; not fabricated) | — |
@@ -150,15 +151,24 @@ freshness counter). `SMCPhxSensor` looks up PhxBringup lazily by class name with
   counter has been stale for more than 5 consecutive 1 s ticks (sleep/stall), so stale values are
   never served. `debug.phx_smc_gpu_temp_mc` / `debug.phx_smc_gpu_mw` read `-1` when unavailable.
 
-`SMCPhxSensor.kext` is version `1.2.1`. `PCPG`/`PG0R` are registered with `VirtualSMCAPI::valueWithFlt()`
+`SMCPhxSensor.kext` is version `1.3.0`. `PCPG`/`PG0R` are registered with `VirtualSMCAPI::valueWithFlt()`
 (4-byte `SmcKeyTypeFloat` payload); `valueWithFp()` is 2-byte `fp*`/`sp*` only and would advertise
 `dataSize=2`, truncating the upper two bytes of the float. The strict 0-`wrmsr`, 0-SMU-mailbox contract
 is unchanged.
 
-### Fan RPM keys (Item 252, ThinkBook 16 G6+ AHP only)
+### Fan RPM keys (Item 252 G6+ AHP, extended for 21J2 in 1.3.0)
 
-Live ACPI audit of the ThinkBook 16 G6+ AHP (`DSDT` + `SSDT-1` `CB-01   `, verified against the
-current tables) found:
+**21J2 (ThinkBook 16 G5+ APO) fallback in 1.3.0:** the SMBIOS/ACPI path above is not present
+(`\_SB.GZFD` exists but `WMAE` does not); EC ERAM offsets 0x06/0xFE were verified constant and are
+not fan RPM. When WMAE fails, `SMCPhxSensor` probes the ITE IT5571 Super I/O chip ID (`0x4E/0x4F`,
+regs `0x20/0x21`; must be `0x5571`) and reads the two internal tachometer channels over the I2EC
+window (SIO `0x2E/0x2F`; sub-regs `0x10/0x11/0x12`; XRAM Fan1 `0x181E/0x181F`, Fan2
+`0x1820/0x1821`). `RPM = 2156250 / count`, count `0`/`0xFFFF` → 0 RPM; reads use a stable
+high-byte double-read retry (5 attempts). Only SIO/I2EC index/address selection bytes are written;
+no PWM, control, tachometer or EC `0x62/0x66` register is written. Chip ID is checked before any
+tachometer address is selected, and both fan channels remain valid at 0 RPM (`FNum=2`).
+
+The original ThinkBook 16 G6+ AHP (`DSDT` + `SSDT-1` `CB-01   `) audit found:
 
 * `\_TZ.VFAN._FST` is a **static placeholder**: it maps `\_SB.FANL` (0/1 → 0, 2 → 2500, 3 → 3500,
   4 → 4500 RPM) and reads no EC register. It is not used.
@@ -215,9 +225,13 @@ Boot arguments:
 | `debug.phx_smc_gpu_mw` | last GPU rail power from the PhxBringup mirror (milliwatts; `-1` when unavailable) |
 | `debug.phx_smc_samples` | successful samples since load |
 | `debug.phx_smc_errors` | invalid/failed samples since load |
-| `debug.phx_smc_fan_count` | read-only fan count from `GZFD.WMAE` (0: unavailable) |
+| `debug.phx_smc_fan_count` | read-only fan count from active backend (0: unavailable) |
 | `debug.phx_smc_fan0_rpm` | last fan 0 RPM (`-1` when unavailable) |
 | `debug.phx_smc_fan1_rpm` | last fan 1 RPM (`-1` when unavailable/absent) |
+| `debug.phx_smc_fan_source` | active backend: 0 none, 1 GZFD.WMAE, 2 ITE IT5571 |
+| `debug.phx_smc_ite_chip_id` | last ITE Super I/O chip ID read (0: not probed) |
+| `debug.phx_smc_fan0_count` | last ITE Fan1 tach count (`-1` when unavailable) |
+| `debug.phx_smc_fan1_count` | last ITE Fan2 tach count (`-1` when unavailable) |
 | `debug.phx_smc_fan_samples` | successful read-only fan samples since load |
 | `debug.phx_smc_fan_errors` | failed/invalid read-only fan samples since load |
 
@@ -281,7 +295,8 @@ Only after the offline gates pass and with explicit owner approval:
 
 * Package power only (no per-core power), and `PSTR`/`PCPC`/`PCPT` are the same number.
 * One temperature for the whole APU; `TC0D`/`TC0E`/`TC0F`/`TC0P` are aliases of the same sample.
-* Fan RPM is read-only telemetry from the OEM `GZFD.WMAE` getter (no control path); min/max/safe/
-  target keys report `0` because the EC exposes no limits, and `FNum` is 0 on non-ThinkBook hosts.
+* Fan RPM is read-only telemetry from the OEM `GZFD.WMAE` getter on G6+ AHP or the ITE IT5571
+  tachometer on 21J2 (no control path); min/max/safe/target keys report `0` because the EC exposes
+  no limits, and `FNum` is 0 when neither backend is present.
 * The kext never unloads (`kern_stop` returns `KERN_FAILURE`): keys already submitted to
   VirtualSMC cannot be withdrawn.

@@ -77,3 +77,30 @@ Live Wave 14B S2B acceptance found two real-hardware defects in 1.2.0; both are 
 Offline verification: `test_smcphx` (ASan/UBSan) and `tests/test_smcphx_fan.py` cover the 4-byte `flt `
 metadata/vectors, all 9 untouched CPU/GPU keys, and the five fan-topology cases; full offline CI and
 privacy audit pass; staged kext at `/Users/Shared/nullarc-smcphx-1.2.1-stage-20261222/`.
+
+## 21J2 update (`SMCPhxSensor.kext 1.3.0`) — ITE IT5571 tachometer fallback
+
+Live Arch Linux probe on the ThinkBook 16 G5+ APO (`21J2`) showed that `\_SB.GZFD` exists but
+`WMAE` is absent, so the 1.2.x fan path stayed fail-closed there. EC RAM 0x06/0xFE were constant
+(41/0) while both fans spun; the ITE IT5571 internal tachometer at Super I/O `0x4E/0x4F` is the
+real source (chip ID `0x5571`, I2EC window via SIO `0x2E/0x2F`, Fan1 at XRAM `0x181E/0x181F`,
+Fan2 at `0x1820/0x1821`, `RPM = 2156250 / count`; count `0`/`0xFFFF` means stopped).
+
+* `1.3.0` keeps `GZFD.WMAE` as the first backend for G6+ AHP compatibility. When WMAE fails, it
+  probes the ITE chip ID (must equal `0x5571`) and reads the two tach channels with a stable
+  high-byte double-read retry (5 attempts); the other path is never written.
+* Only Super I/O index/data ports `0x4E/0x4F` are touched. Writes select the SIO/I2EC address
+  registers (`0x2E/0x2F`, `0x10/0x11/0x12`); no PWM, control, tachometer or EC (`0x62/0x66`)
+  register is written. The strict 0-`wrmsr`, single `configWrite32` (SMN index latch) contracts
+  are unchanged.
+* Count decode: `0` and `0xFFFF` → valid 0 RPM (stopped); other counts divide `2156250` and clamp
+  at `10000` RPM. Both valid channels → `FNum=2` even at 0 RPM (same topology rule as 1.2.1).
+  A failed channel is invalid (fail closed) instead of fabricated.
+* New read-only sysctls: `debug.phx_smc_fan_source` (0 none / 1 WMAE / 2 ITE),
+  `debug.phx_smc_ite_chip_id`, `debug.phx_smc_fan0_count`, `debug.phx_smc_fan1_count`.
+* Golden decode vectors from the 2026-12-26 Live capture: `0x03A8 (936) → 2303 RPM`,
+  `0x058E (1422) → 1516 RPM`, `0x028E (654) → 3297 RPM`. Offline tests cover constants, decode,
+  chip-ID-before-tach ordering, read-only SIO port restriction and fallback order.
+* Built kext 1.3.0 disassembly contains `inb/outb` only on ports `$0x4e`/`$0x4f`; no `wrmsr`.
+  Ready for real-device verification after rebuilding the EFI/kext; live system was not modified
+  by the offline build.

@@ -415,6 +415,59 @@ inline FanTopology computeFanTopology(bool fan0Valid, uint32_t fan0Rpm,
     return t;
 }
 
+// ---- Read-only ITE IT5571 internal tachometer (ThinkBook 16 G5+ APO 21J2) -----------------------
+//
+// Measured on this machine with Arch Linux Live (read-only SIO/I2EC probe, see docs and
+// ~/project/artifacts/hackintosh/livecd-results/20261226-fan-auto/):
+//   * ITE IT5571 at Super I/O 0x4E/0x4F (chip ID registers 0x20/0x21 = 0x5571);
+//   * I2EC window through SIO 0x2E/0x2F, sub-registers 0x10 (address low), 0x11 (address high),
+//     0x12 (data);
+//   * Fan1 count at XRAM 0x181E/0x181F, Fan2 at 0x1820/0x1821;
+//   * RPM = 2156250 / count; count 0 or 0xFFFF means stopped (0 RPM).
+// This is the only fan RPM source on 21J2: EC0 ERAM 0x06/0xFE stay constant (41/0) even while both
+// fans spin. The SIO/I2EC writes only select registers (0x4E index, 0x2E/0x2F window, 0x10/0x11
+// address, 0x12 data read); no PWM/control/tachometer register is ever written.
+constexpr uint16_t kSioIndexPort = 0x4Eu;
+constexpr uint16_t kSioDataPort = 0x4Fu;
+constexpr uint8_t kSioChipIdHighReg = 0x20u;
+constexpr uint8_t kSioChipIdLowReg = 0x21u;
+constexpr uint8_t kSioI2ecIndexReg = 0x2Eu;
+constexpr uint8_t kSioI2ecDataReg = 0x2Fu;
+constexpr uint8_t kI2ecAddrLowReg = 0x10u;
+constexpr uint8_t kI2ecAddrHighReg = 0x11u;
+constexpr uint8_t kI2ecDataReg = 0x12u;
+constexpr uint16_t kIteIt5571ChipId = 0x5571u;
+constexpr uint16_t kIteTachBase = 0x181Eu;
+constexpr uint8_t kIteTachRetries = 5u;
+constexpr uint32_t kIteTachNumerator = 2156250u;
+constexpr uint16_t kIteTachStopped = 0xFFFFu;
+
+struct IteTachSample {
+    bool valid;
+    uint32_t rpm;
+    uint16_t count;
+};
+
+inline uint16_t packIteWord(uint8_t high, uint8_t low) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(high) << 8) | low);
+}
+
+// Stable-read counts are always structurally valid; 0 and 0xFFFF are the stopped sentinels and
+// map to 0 RPM (an installed, stationary fan), never to an unavailable channel. Other counts are
+// clamped at the same 10000 RPM SMC ceiling as the WMAE path.
+inline IteTachSample decodeIteTach(uint16_t count) {
+    IteTachSample s{true, 0u, count};
+    if (count == 0u || count == kIteTachStopped) {
+        s.rpm = 0u;
+        return s;
+    }
+    uint32_t rpm = kIteTachNumerator / count;
+    if (rpm > kFanRpmMax)
+        rpm = kFanRpmMax;
+    s.rpm = rpm;
+    return s;
+}
+
 // Build the 4-byte WMAE Arg2 buffer: CreateWordField(Arg2, 0, TYP0) + byte 2 FEA0 + byte 3 DEV0.
 inline void encodeFanWmiRequest(uint8_t type, uint8_t out[4]) {
     out[0] = type;

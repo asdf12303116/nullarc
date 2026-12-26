@@ -449,6 +449,51 @@ void testFanRpm() {
           "F1ID name bytes 4..15 are space-padded 'System Fan' at location 0x0E");
 }
 
+void testIteFan() {
+    using namespace phxsmc;
+
+    // ITE IT5571 Super I/O + I2EC constants verified on the ThinkBook 16 G5+ APO 21J2.
+    CHECK(kSioIndexPort == 0x4Eu && kSioDataPort == 0x4Fu,
+          "ITE Super I/O index/data ports are 0x4E/0x4F");
+    CHECK(kSioChipIdHighReg == 0x20u && kSioChipIdLowReg == 0x21u,
+          "ITE chip ID registers are 0x20/0x21");
+    CHECK(kSioI2ecIndexReg == 0x2Eu && kSioI2ecDataReg == 0x2Fu,
+          "ITE I2EC window selectors are 0x2E/0x2F");
+    CHECK(kI2ecAddrLowReg == 0x10u && kI2ecAddrHighReg == 0x11u && kI2ecDataReg == 0x12u,
+          "ITE I2EC sub-registers are 0x10/0x11/0x12");
+    CHECK(kIteIt5571ChipId == 0x5571u, "ITE chip ID constant is 0x5571");
+    CHECK(kIteTachBase == 0x181Eu, "ITE Fan1 tachometer base is 0x181E");
+    CHECK(kIteTachNumerator == 2156250u, "ITE tachometer numerator is 2156250");
+    CHECK(packIteWord(0x55u, 0x71u) == 0x5571u, "packIteWord combines high/low chip ID bytes");
+
+    // Golden counts observed in Arch Linux Live fan-auto CSV (2026-12-26).
+    IteTachSample stopped0 = decodeIteTach(0u);
+    CHECK(stopped0.valid && stopped0.rpm == 0u,
+          "ITE count 0 means stopped -> valid 0 RPM");
+    IteTachSample stoppedF = decodeIteTach(0xFFFFu);
+    CHECK(stoppedF.valid && stoppedF.rpm == 0u,
+          "ITE count 0xFFFF means stopped/invalid -> valid 0 RPM");
+    IteTachSample fan1 = decodeIteTach(0x03A8u);  // 936 -> 2303 RPM
+    CHECK(fan1.valid && fan1.rpm == 2303u, "ITE count 0x03A8 -> 2303 RPM");
+    IteTachSample fan2 = decodeIteTach(0x058Eu);  // 1422 -> 1516 RPM
+    CHECK(fan2.valid && fan2.rpm == 1516u, "ITE count 0x058E -> 1516 RPM");
+    IteTachSample slow = decodeIteTach(0x028Eu);  // 654 -> 3297 RPM
+    CHECK(slow.valid && slow.rpm == 3297u, "ITE count 0x028E -> 3297 RPM");
+    IteTachSample clamp = decodeIteTach(1u);
+    CHECK(clamp.valid && clamp.rpm == kFanRpmMax,
+          "ITE impossibly small count clamps to 10000 RPM ceiling");
+
+    // Both channels valid (including stopped) -> FNum=2; one invalid -> count follows validity.
+    FanTopology bothStopped = computeFanTopology(stopped0.valid, stopped0.rpm,
+                                                 stoppedF.valid, stoppedF.rpm);
+    CHECK(bothStopped.count == 2 && bothStopped.fan0Valid && bothStopped.fan1Valid &&
+              bothStopped.fan0Rpm == 0 && bothStopped.fan1Rpm == 0,
+          "ITE both stopped -> FNum=2, both fan keys valid at 0 RPM");
+    FanTopology bothSpinning = computeFanTopology(fan1.valid, fan1.rpm, fan2.valid, fan2.rpm);
+    CHECK(bothSpinning.count == 2 && bothSpinning.fan0Rpm == 2303 && bothSpinning.fan1Rpm == 1516,
+          "ITE both spinning -> FNum=2, 2303/1516 RPM");
+}
+
 }  // namespace
 
 int main() {
@@ -458,6 +503,7 @@ int main() {
     testEncoders();
     testGpuMirrorAndKeys();
     testFanRpm();
+    testIteFan();
     if (fails) {
         std::printf("%d smcphx checks FAILED\n", fails);
         return EXIT_FAILURE;

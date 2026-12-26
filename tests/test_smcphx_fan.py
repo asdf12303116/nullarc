@@ -7,9 +7,10 @@ Validates:
     F<i>Sf/F<i>Tg/F<i>Md/F<i>ID), including fpe2, flt  and {fds wire-format parity;
   * WMAE read-only getter request bytes, RPM scaling (FAxS * 100), sentinel rejection and
     [0, 10000] RPM clamping;
-  * fail-closed fan_count == 0 when \\_SB.GZFD / WMAE is missing;
+  * fail-closed fan_count == 0 when GZFD / WMAE and the ITE backend are missing;
   * strict read-only source contract (no SMC_KEY_ATTRIBUTE_WRITE, no EC writes, no raw
-    0x62/0x66 I/O, only the GZFD.WMAE getter is evaluated) and 0-wrmsr disassembly check.
+    0x62/0x66 I/O or 0xFC7E MMIO, only the GZFD.WMAE getter and read-only ITE IT5571 SIO/I2EC
+    tachometer helpers on 0x4E/0x4F) and 0-wrmsr disassembly check.
 
 Pure source inspection + Python mirrors of phx_smc_math.h and Stats SMC.swift.
 No IOKit, no hardware, no system mutation.
@@ -307,9 +308,9 @@ class FanKeySchemaTests(unittest.TestCase):
         self.assertIn("FNum overrides VirtualSMC's Generic-provider default 0", self.src)
         self.assertIn("<key>com.apple.iokit.IOACPIFamily</key>", self.plist)
         self.assertIn("com.apple.iokit.IOACPIFamily", self.build)
-        self.assertIn("<string>1.2.1</string>", self.plist)
-        self.assertIn("MODULE_VERSION=1.2.1", self.build)
-        self.assertIn('KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.1"', self.src)
+        self.assertIn("<string>1.3.0</string>", self.plist)
+        self.assertIn("MODULE_VERSION=1.3.0", self.build)
+        self.assertIn('KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.3.0"', self.src)
 
     def test_async_sampling_and_no_acpi_in_key_read(self) -> None:
         self.assertIn("kFanSampleIntervalMs = 2000", self.src)
@@ -335,14 +336,18 @@ class FanKeySchemaTests(unittest.TestCase):
 
     def test_fail_closed_and_read_only_source(self) -> None:
         code = _strip_comments(self.src)
-        # Fail closed when GZFD is absent: fanCount_ = 0, valid = 0, sysctls -1.
+        # Fail closed when neither fan backend is present: fanCount_ = 0, valid = 0, sysctls -1.
         self.assertIn('IORegistryEntry::fromPath("/_SB/GZFD", gIOACPIPlane)', code)
         self.assertIn("__atomic_store_n(&fanCount_, 0, __ATOMIC_RELEASE)", code)
         self.assertIn("__atomic_store_n(&fanValid_[0], 0, __ATOMIC_RELEASE)", code)
         self.assertIn("return SmcNotFound;", code)
-        # No raw EC I/O port access and no EC-write helpers.
-        for token in ("outb(", "inb(", "0x62", "0x66", "0xFC7E"):
+        # No raw EC I/O (ports 0x62/0x66 or MMIO 0xFC7E) and no EC-write helpers. The only port I/O
+        # is the read-only ITE IT5571 Super I/O access through 0x4E/0x4F.
+        for token in ("0x62", "0x66", "0xFC7E"):
             self.assertNotIn(token, code, f"forbidden raw EC/MMIO access token {token}")
+        ports = set(re.findall(r"\b(?:inb|outb)\(\s*([^,)]+)", code))
+        self.assertEqual(ports, {"phxsmc::kSioIndexPort", "phxsmc::kSioDataPort"},
+                         "port I/O must only target the ITE Super I/O 0x4E/0x4F pair")
         # Strict 0-wrmsr contract in sources.
         for src in (self.src, self.math):
             self.assertIsNone(re.search(r"(?<![A-Za-z_])wrmsr(?![A-Za-z_])", src))
@@ -359,8 +364,71 @@ class FanKeySchemaTests(unittest.TestCase):
             ["otool", "-tV", str(binary)], check=True, capture_output=True, text=True
         ).stdout
         self.assertIsNone(re.search(r"(^|\s)wrmsr(\s|$)", dis, re.M))
-        self.assertNotRegex(dis, r"\bout[bwlq]?\b")
-        self.assertNotRegex(dis, r"\bin[bwlq]?\b")
+
+
+class IteTachometerTests(unittest.TestCase):
+    """ITE IT5571 internal tachometer path for ThinkBook 16 G5+ APO 21J2."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.src = _read("src/smcphx/SMCPhxSensor.cpp")
+        cls.math = _read("src/smcphx/phx_smc_math.h")
+
+    def test_ite_constants_and_decode(self) -> None:
+        for token in (
+            "kSioIndexPort = 0x4Eu", "kSioDataPort = 0x4Fu",
+            "kSioChipIdHighReg = 0x20u", "kSioChipIdLowReg = 0x21u",
+            "kSioI2ecIndexReg = 0x2Eu", "kSioI2ecDataReg = 0x2Fu",
+            "kI2ecAddrLowReg = 0x10u", "kI2ecAddrHighReg = 0x11u", "kI2ecDataReg = 0x12u",
+            "kIteIt5571ChipId = 0x5571u", "kIteTachBase = 0x181Eu",
+            "kIteTachNumerator = 2156250u", "kIteTachRetries = 5u",
+            "kIteTachStopped = 0xFFFFu",
+            "decodeIteTach(uint16_t count)", "packIteWord(uint8_t high, uint8_t low)",
+        ):
+            self.assertIn(token, self.math, f"missing ITE constant/helper {token}")
+
+        # Mirror decodeIteTach(): stopped counts map to valid 0 RPM; others divide then clamp.
+        def decode(count: int) -> tuple[bool, int]:
+            if count in (0, 0xFFFF):
+                return True, 0
+            return True, min(2156250 // count, 10000)
+
+        self.assertEqual(decode(0), (True, 0))
+        self.assertEqual(decode(0xFFFF), (True, 0))
+        self.assertEqual(decode(0x03A8), (True, 2303))
+        self.assertEqual(decode(0x058E), (True, 1516))
+        self.assertEqual(decode(0x028E), (True, 3297))
+        self.assertEqual(decode(1), (True, 10000))
+        self.assertIn("if (count == 0u || count == kIteTachStopped)", self.math)
+        self.assertIn("kIteTachNumerator / count", self.math)
+        self.assertIn("if (rpm > kFanRpmMax)", self.math)
+
+    def test_ite_backend_read_only_sequence_and_fallback(self) -> None:
+        code = _strip_comments(self.src)
+        self.assertIn("iteSioReadByte", code)
+        self.assertIn("iteSioWrite", code)
+        self.assertIn("iteI2ecSelect", code)
+        self.assertIn("iteI2ecRead", code)
+        self.assertIn("iteReadChipId()", code)
+        self.assertIn("iteReadTachCount(0, count0)", code)
+        self.assertIn("iteReadTachCount(1, count1)", code)
+        # Chip ID must be verified before touching I2EC tachometer addresses.
+        self.assertLess(code.index("iteChipId_ != phxsmc::kIteIt5571ChipId"),
+                        code.index("iteReadTachCount(0, count0)"))
+        # The ITE path is the fallback after the existing WMAE backend fails.
+        self.assertLess(code.index('evalFanRaw(phxsmc::kFanWmiTypeFan1'),
+                        code.index("readIteFanCounts(iteCount0"))
+        self.assertIn("fanPath_ = kFanPathWmae", code)
+        self.assertIn("fanPath_ = kFanPathIte", code)
+        self.assertIn("decodeIteTach(iteCount0)", code)
+        self.assertIn("decodeIteTach(iteCount1)", code)
+        self.assertIn("gPhxSmcFanSource", code)
+        self.assertIn("gPhxSmcIteChipId", code)
+        self.assertIn("gPhxSmcFan0Count", code)
+        self.assertIn("gPhxSmcFan1Count", code)
+        # The only outb/inb calls are the SIO helpers, with no EC/PWM write path.
+        for forbidden in ("SENSOR_WRITE", "PWM", "0x1804", "0x1805", "configWrite32(static_cast<UInt8>(kSmnDataRegister)"):
+            self.assertNotIn(forbidden, code, f"unexpected write token {forbidden}")
 
 
 if __name__ == "__main__":

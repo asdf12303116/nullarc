@@ -25,12 +25,13 @@
 // touch hardware, so an SMC read can never stall in PCI configuration space — and VirtualSMC is free
 // to call readAccess() with preemption disabled, where a sleeping lock is illegal.
 //
-// Fan RPM (Item 252, ThinkBook 16 G6+ AHP only): a second, dedicated low-frequency workloop timer
-// calls the confirmed read-only ACPI getter \_SB.GZFD.WMAE(0, 0x11, {TYP0,0,FEA0=3,DEV0=4}) for
-// TYP0=1/2. That branch only reads EC0.FA1S/FA2S (SystemMemory CCMM offsets 0x104/0x12B, 100 RPM
-// units); it never writes EC registers and never calls the mutating ERCD/ERWT/EIDW mailbox paths.
-// VFAN._FST is a static placeholder (FANL -> 0/2500/3500/4500) and is not used. The fan keys
-// (FNum/F0*/F1*) are served from atomics; if GZFD/WMAE is absent the fan count stays 0 (fail closed).
+// Fan RPM: two read-only backends, probed in order. The original ThinkBook 16 G6+ AHP path calls
+// \_SB.GZFD.WMAE(0, 0x11, {TYP0,0,FEA0=3,DEV0=4}) for TYP0=1/2, which reads EC0.FA1S/FA2S. That path
+// is absent on 21J2 (GZFD exists but WMAE does not), so the fallback reads the ITE IT5571 internal
+// tachometer over Super I/O 0x4E/0x4F and the I2EC window (XRAM 0x181E..0x1821, RPM = 2156250 /
+// count). Both paths only write the index/address-selection registers needed to read; no EC/ITE
+// PWM, control or tachometer register is written. If neither backend is present, fan keys stay
+// fail-closed (FNum = 0, F0Ac/F1Ac = SmcNotFound).
 //
 // Temperature keys are registered as soon as an admitted AMD Family 19h CPU is seen, NOT only after a
 // successful first sample: at start() time this plugin is attached to IOResources, before the
@@ -55,6 +56,7 @@
 #include <sys/sysctl.h>
 
 #include <i386/proc_reg.h>  // rdmsr_carefully()
+#include <architecture/i386/pio.h>  // inb/outb for the read-only ITE IT5571 tachometer
 
 // Lilu's and VirtualSMC's headers carry their own sign-conversion/shadow warnings; ours stay checked.
 #pragma clang diagnostic push
@@ -82,8 +84,12 @@ static int gPhxSmcGpuMw = -1;      // GPU rail power from PhxBringup 1 Hz mirror
 static int gPhxSmcRootBound = 0;   // 1 once pci1022,14e8@0 has been bound (lazy, from sample())
 static uint32_t gPhxSmcSmnRaw = 0; // last raw word read from SMN 0x00059800 (0 = not sampled yet)
 static int gPhxSmcFanCount = 0;    // 0 = no read-only fan path / unavailable; 1 or 2 when sampled
-static int gPhxSmcFan0Rpm = -1;    // last fan 0 RPM from GZFD.WMAE (-1: unavailable)
-static int gPhxSmcFan1Rpm = -1;    // last fan 1 RPM from GZFD.WMAE (-1: unavailable / absent)
+static int gPhxSmcFan0Rpm = -1;    // last fan 0 RPM from active fan backend (-1: unavailable)
+static int gPhxSmcFan1Rpm = -1;    // last fan 1 RPM from active fan backend (-1: unavailable / absent)
+static int gPhxSmcFanSource = 0;   // 0 = none, 1 = ACPI GZFD.WMAE, 2 = ITE IT5571 tachometer
+static int gPhxSmcIteChipId = 0;   // last ITE Super I/O chip ID read (0: not probed)
+static int gPhxSmcFan0Count = -1;  // last ITE IT5571 Fan1 tach count (-1: unavailable)
+static int gPhxSmcFan1Count = -1;  // last ITE IT5571 Fan2 tach count (-1: unavailable)
 static uint64_t gPhxSmcFanSamples = 0;
 static uint64_t gPhxSmcFanErrors = 0;
 static uint64_t gPhxSmcSamples = 0;
@@ -104,11 +110,19 @@ SYSCTL_INT(_debug, OID_AUTO, phx_smc_root_bound, CTLFLAG_RD | CTLFLAG_LOCKED, &g
 SYSCTL_UINT(_debug, OID_AUTO, phx_smc_smn_raw, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcSmnRaw, 0,
             "last raw word read from k10temp SMN 0x00059800 (0: no valid read yet)");
 SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFanCount, 0,
-           "read-only fan count from ACPI GZFD.WMAE (0: unavailable)");
+           "read-only fan count from ACPI GZFD.WMAE or ITE IT5571 tachometer (0: unavailable)");
 SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan0_rpm, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFan0Rpm, 0,
-           "last fan 0 RPM from ACPI GZFD.WMAE (-1: unavailable)");
+           "last fan 0 RPM from the active read-only fan backend (-1: unavailable)");
 SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan1_rpm, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFan1Rpm, 0,
-           "last fan 1 RPM from ACPI GZFD.WMAE (-1: unavailable)");
+           "last fan 1 RPM from the active read-only fan backend (-1: unavailable)");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan_source, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFanSource, 0,
+           "active fan backend: 0 none, 1 ACPI GZFD.WMAE, 2 ITE IT5571 tachometer");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_ite_chip_id, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcIteChipId, 0,
+           "last ITE Super I/O chip ID read (0: not probed)");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan0_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFan0Count, 0,
+           "last ITE IT5571 Fan1 tach count (-1: unavailable)");
+SYSCTL_INT(_debug, OID_AUTO, phx_smc_fan1_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFan1Count, 0,
+           "last ITE IT5571 Fan2 tach count (-1: unavailable)");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_fan_samples, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFanSamples,
             "successful read-only fan samples since load");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_fan_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhxSmcFanErrors,
@@ -121,8 +135,12 @@ SYSCTL_QUAD(_debug, OID_AUTO, phx_smc_errors, CTLFLAG_RD | CTLFLAG_LOCKED, &gPhx
 namespace {
 
 constexpr uint32_t kSampleIntervalMs = 1000;    // low frequency: one second is plenty for a sensor
-constexpr uint32_t kFanSampleIntervalMs = 2000; // ACPI GZFD.WMAE can take seconds; poll politely
+constexpr uint32_t kFanSampleIntervalMs = 2000; // keep fan polling polite (WMAE can block; ITE I/O is cheap)
 constexpr uint32_t kSysctlDelayMs = 20000;      // sysctl_register_oid is not usable this early in boot
+
+constexpr int32_t kFanPathNone = 0;
+constexpr int32_t kFanPathWmae = 1;
+constexpr int32_t kFanPathIte = 2;
 
 constexpr uint32_t kSmnIndexRegister = 0x60;  // NB_SMN_INDEX: the read address is latched here
 constexpr uint32_t kSmnDataRegister = 0x64;   // NB_SMN_DATA: read only, never written
@@ -138,6 +156,8 @@ struct sysctl_oid *const kOids[] = {
     &sysctl__debug_phx_smc_errors,  &sysctl__debug_phx_smc_fan_count,
     &sysctl__debug_phx_smc_fan0_rpm, &sysctl__debug_phx_smc_fan1_rpm,
     &sysctl__debug_phx_smc_fan_samples, &sysctl__debug_phx_smc_fan_errors,
+    &sysctl__debug_phx_smc_fan_source, &sysctl__debug_phx_smc_ite_chip_id,
+    &sysctl__debug_phx_smc_fan0_count, &sysctl__debug_phx_smc_fan1_count,
 };
 
 inline void cpuidLeaf(uint32_t leaf, uint32_t out[4]) {
@@ -185,6 +205,53 @@ bool copyNumberPropU32(IORegistryEntry *entry, const char *name, uint32_t &out) 
         out = num->unsigned32BitValue();
     obj->release();
     return ok;
+}
+
+// ITE IT5571 Super I/O + I2EC read-only helpers. Called only on fanWorkloop_, never from an SMC
+// key read callback. The only writes are the index/address selection registers required to read
+// the internal tachometer; no PWM/control/tachometer register is written.
+inline uint8_t iteSioReadByte(uint8_t reg) {
+    outb(phxsmc::kSioIndexPort, reg);
+    return inb(phxsmc::kSioDataPort);
+}
+
+inline void iteSioWrite(uint8_t reg, uint8_t value) {
+    outb(phxsmc::kSioIndexPort, reg);
+    outb(phxsmc::kSioDataPort, value);
+}
+
+inline void iteI2ecSelect(uint8_t reg) {
+    iteSioWrite(phxsmc::kSioI2ecIndexReg, reg);
+    outb(phxsmc::kSioIndexPort, phxsmc::kSioI2ecDataReg);
+}
+
+inline uint8_t iteI2ecRead(uint16_t address) {
+    iteI2ecSelect(phxsmc::kI2ecAddrHighReg);
+    outb(phxsmc::kSioDataPort, static_cast<uint8_t>((address >> 8) & 0xFFu));
+    iteI2ecSelect(phxsmc::kI2ecAddrLowReg);
+    outb(phxsmc::kSioDataPort, static_cast<uint8_t>(address & 0xFFu));
+    iteI2ecSelect(phxsmc::kI2ecDataReg);
+    return inb(phxsmc::kSioDataPort);
+}
+
+inline uint16_t iteReadChipId() {
+    const uint8_t high = iteSioReadByte(phxsmc::kSioChipIdHighReg);
+    const uint8_t low = iteSioReadByte(phxsmc::kSioChipIdLowReg);
+    return phxsmc::packIteWord(high, low);
+}
+
+bool iteReadTachCount(uint8_t channel, uint16_t &count) {
+    const uint16_t reg = static_cast<uint16_t>(phxsmc::kIteTachBase + 2u * channel);
+    for (uint8_t attempt = 0; attempt < phxsmc::kIteTachRetries; attempt++) {
+        const uint8_t high = iteI2ecRead(static_cast<uint16_t>(reg + 1u));
+        const uint8_t low = iteI2ecRead(reg);
+        const uint8_t highAgain = iteI2ecRead(static_cast<uint16_t>(reg + 1u));
+        if (high == highAgain) {
+            count = phxsmc::packIteWord(high, low);
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -281,8 +348,9 @@ public:
     uint32_t gpuMilliW {0};
     int32_t gpuTempValid_ {0};
     int32_t gpuPowerValid_ {0};
-    // Read-only EC fan RPM sampled asynchronously from \_SB.GZFD.WMAE. fanCount_ is 0 until a valid
-    // sample exists (fail closed when GZFD/WMAE is absent); fanValid_[i] gates F<i>Ac.
+    // Read-only fan RPM sampled asynchronously from ACPI GZFD.WMAE or, on 21J2 where WMAE is
+    // absent, the ITE IT5571 internal tachometer. fanCount_ is 0 until a valid sample exists
+    // (fail closed when neither backend is present); fanValid_[i] gates F<i>Ac.
     int32_t fanCount_ {0};
     uint32_t fanRpm_[2] {0, 0};
     int32_t fanValid_[2] {0, 0};
@@ -301,6 +369,7 @@ private:
     bool findPhxBringup();
     bool findFanDevice();
     bool evalFanRaw(uint8_t fanType, uint32_t &rawRpm);
+    bool readIteFanCounts(uint16_t &count0, uint16_t &count1, bool &valid0, bool &valid1);
     bool smnRead32(uint32_t address, uint32_t &value);
     void addKeys();
 
@@ -327,6 +396,9 @@ private:
     bool havePowerKeys_ {false};
     bool havePrevEnergy_ {false};
     bool fanDeviceLogged_ {false};
+    bool iteLogged_ {false};
+    int32_t fanPath_ {kFanPathNone};
+    uint16_t iteChipId_ {0};
     uint64_t prevNs_ {0};
     uint32_t prevEnergy_ {0};
     uint8_t energyExp_ {0};
@@ -504,9 +576,83 @@ bool SMCPhxSensor::evalFanRaw(uint8_t fanType, uint32_t &rawRpm) {
     return ok;
 }
 
+bool SMCPhxSensor::readIteFanCounts(uint16_t &count0, uint16_t &count1,
+                                    bool &valid0, bool &valid1) {
+    valid0 = false;
+    valid1 = false;
+    iteChipId_ = iteReadChipId();
+    __atomic_store_n(&gPhxSmcIteChipId, static_cast<int>(iteChipId_), __ATOMIC_RELAXED);
+    if (iteChipId_ != phxsmc::kIteIt5571ChipId)
+        return false;
+    valid0 = iteReadTachCount(0, count0);
+    valid1 = iteReadTachCount(1, count1);
+    return valid0 || valid1;
+}
+
 void SMCPhxSensor::sampleFans() {
     uint64_t samples = 0, errors = 0;
-    if (!findFanDevice()) {
+    phxsmc::FanRpmSample fan0{false, 0u};
+    phxsmc::FanRpmSample fan1{false, 0u};
+    uint16_t iteCount0 = 0, iteCount1 = 0;
+    bool iteValid0 = false, iteValid1 = false;
+    int32_t source = kFanPathNone;
+
+    // Keep the existing ACPI GZFD.WMAE backend first for ThinkBook 16 G6+ AHP compatibility. On
+    // 21J2 GZFD exists but WMAE is absent, so a failed probe falls through to the ITE tachometer.
+    if (fanPath_ != kFanPathIte && findFanDevice()) {
+        uint32_t raw0 = 0, raw1 = 0;
+        const bool eval0 = evalFanRaw(phxsmc::kFanWmiTypeFan1, raw0);
+        const bool eval1 = evalFanRaw(phxsmc::kFanWmiTypeFan2, raw1);
+        if (eval0)
+            fan0 = phxsmc::decodeFanRpm(raw0);
+        if (eval1)
+            fan1 = phxsmc::decodeFanRpm(raw1);
+        if (eval0 && fan0.valid) {
+            fanPath_ = kFanPathWmae;
+            source = kFanPathWmae;
+            samples++;
+            if (fan1.valid)
+                samples++;
+            else if (!eval1)
+                errors++;
+            // A valid 0xFF00 / 25500 (FAxS=0xFF) response on fan 2 is the single-fan "absent"
+            // sentinel, not an error; a valid 0 RPM reading is an installed fan that is stopped.
+        } else {
+            fanPath_ = kFanPathNone;
+        }
+    }
+
+    if (source == kFanPathNone) {
+        if (readIteFanCounts(iteCount0, iteCount1, iteValid0, iteValid1)) {
+            fanPath_ = kFanPathIte;
+            source = kFanPathIte;
+            if (iteValid0) {
+                const phxsmc::IteTachSample sample = phxsmc::decodeIteTach(iteCount0);
+                fan0 = phxsmc::FanRpmSample{sample.valid, sample.rpm};
+            }
+            if (iteValid1) {
+                const phxsmc::IteTachSample sample = phxsmc::decodeIteTach(iteCount1);
+                fan1 = phxsmc::FanRpmSample{sample.valid, sample.rpm};
+            }
+            if (fan0.valid)
+                samples++;
+            else
+                errors++;
+            if (fan1.valid)
+                samples++;
+            else
+                errors++;
+            if (!iteLogged_) {
+                IOLog("SMCPhxSensor: ITE IT5571 read-only fan tachometer active (chip=0x%04X)\n",
+                      static_cast<unsigned>(iteChipId_));
+                iteLogged_ = true;
+            }
+        } else {
+            fanPath_ = kFanPathNone;
+        }
+    }
+
+    if (source == kFanPathNone) {
         __atomic_store_n(&fanRpm_[0], 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&fanRpm_[1], 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&fanValid_[0], 0, __ATOMIC_RELEASE);
@@ -515,30 +661,15 @@ void SMCPhxSensor::sampleFans() {
         __atomic_store_n(&gPhxSmcFanCount, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&gPhxSmcFan0Rpm, -1, __ATOMIC_RELAXED);
         __atomic_store_n(&gPhxSmcFan1Rpm, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcFanSource, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcFan0Count, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcFan1Count, -1, __ATOMIC_RELAXED);
         return;
     }
 
-    uint32_t raw0 = 0, raw1 = 0;
-    const bool eval0 = evalFanRaw(phxsmc::kFanWmiTypeFan1, raw0);
-    const bool eval1 = evalFanRaw(phxsmc::kFanWmiTypeFan2, raw1);
-    const phxsmc::FanRpmSample fan0 =
-        eval0 ? phxsmc::decodeFanRpm(raw0) : phxsmc::FanRpmSample{false, 0};
-    const phxsmc::FanRpmSample fan1 =
-        eval1 ? phxsmc::decodeFanRpm(raw1) : phxsmc::FanRpmSample{false, 0};
-
-    if (!eval0 || !fan0.valid)
-        errors++;
-    else
-        samples++;
-    if (!eval1)
-        errors++;
-    else if (fan1.valid)
-        samples++;
-    // A valid 0xFF00 / 25500 (FAxS=0xFF) response on fan 2 is the single-fan "absent" sentinel,
-    // not an error; a valid 0 RPM reading is an installed fan that is currently stopped.
-
     // Topology is independent of fan speed: both channels valid => 2 fans even at 0 RPM, so FNum
-    // stays 2 and F1Ac stays readable (0x0000) when the fans idle down to a stop.
+    // stays 2 and F1Ac stays readable (0x0000) when the fans idle down to a stop. An ITE read
+    // failure on one channel leaves that channel invalid instead of fabricating a value.
     const phxsmc::FanTopology topology =
         phxsmc::computeFanTopology(fan0.valid, fan0.rpm, fan1.valid, fan1.rpm);
     __atomic_store_n(&fanRpm_[0], fan0.rpm, __ATOMIC_RELAXED);
@@ -550,6 +681,16 @@ void SMCPhxSensor::sampleFans() {
     __atomic_store_n(&gPhxSmcFanCount, topology.count, __ATOMIC_RELAXED);
     __atomic_store_n(&gPhxSmcFan0Rpm, topology.fan0Rpm, __ATOMIC_RELAXED);
     __atomic_store_n(&gPhxSmcFan1Rpm, topology.fan1Rpm, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPhxSmcFanSource, source, __ATOMIC_RELAXED);
+    if (source == kFanPathIte) {
+        __atomic_store_n(&gPhxSmcFan0Count, iteValid0 ? static_cast<int>(iteCount0) : -1,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcFan1Count, iteValid1 ? static_cast<int>(iteCount1) : -1,
+                         __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&gPhxSmcFan0Count, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&gPhxSmcFan1Count, -1, __ATOMIC_RELAXED);
+    }
     if (samples)
         __atomic_add_fetch(&gPhxSmcFanSamples, samples, __ATOMIC_RELAXED);
     if (errors)
@@ -721,9 +862,10 @@ void SMCPhxSensor::addKeys() {
     //   TG0D < TG0P.
     //
     // Fan RPM: FNum (ui8, 0/1/2) + per-fan F<i>Ac/Mn/Mx/Sf/Tg (fpe2) and F<i>Md (ui8, 0=auto) /
-    //   F<i>ID ({fds) from read-only ACPI GZFD.WMAE. VirtualSMC's Generic provider ships FNum=0
-    //   ("Total fan number, this should be put to a plugin"); loadPlugin() overrides that core key
-    //   once. All fan keys are read-only (no SMC_KEY_ATTRIBUTE_WRITE): there is no fan-control path.
+    //   F<i>ID ({fds) from the read-only fan backends (ACPI GZFD.WMAE on G6+ AHP, or ITE IT5571
+    //   internal tachometer on 21J2). VirtualSMC's Generic provider ships FNum=0 ("Total fan
+    //   number, this should be put to a plugin"); loadPlugin() overrides that core key once. All
+    //   fan keys are read-only (no SMC_KEY_ATTRIBUTE_WRITE): there is no fan-control path.
     // CPU Power: PCPC/PCPT/PSTR (sp96, scale 64) from RAPL.
     // GPU Power: PCPG and PG0R (flt , 4-byte IEEE-754 Watts) from PhxBringup's 1 Hz read-only
     //   IOReg mirror; answer SmcNotFound when PhxBringup is absent or stale. Stats.app decodes
@@ -1028,7 +1170,7 @@ bool SMCPhxSensor::start(IOService *provider) {
         thread_call_enter_delayed(sysctlCall_, deadline);
     }
 
-    IOLog("SMCPhxSensor: keys temp=%d power=%d fans=1(read-only), sampling %u ms, fan %u ms\n",
+    IOLog("SMCPhxSensor: keys temp=%d power=%d fans=auto(read-only WMAE/ITE5571), sampling %u ms, fan %u ms\n",
           haveTempKeys_ ? 1 : 0, havePowerKeys_ ? 1 : 0, kSampleIntervalMs, kFanSampleIntervalMs);
     return true;
 }
@@ -1129,6 +1271,6 @@ EXPORT extern "C" kern_return_t SMCPhxSensor_kern_stop(kmod_info_t *, void *) {
 }
 
 extern "C" {
-KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.2.1", SMCPhxSensor_kern_start,
+KMOD_EXPLICIT_DECL(com.nullarc.SMCPhxSensor, "1.3.0", SMCPhxSensor_kern_start,
                    SMCPhxSensor_kern_stop)
 }
