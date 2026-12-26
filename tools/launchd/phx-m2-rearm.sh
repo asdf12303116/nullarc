@@ -16,6 +16,8 @@
 set -u
 
 M2_FLAG="${PHX_REARM_M2_FLAG:-/Users/Shared/gpu/phxboot-m2}"
+CONF="${PHX_REARM_CONF:-/Library/Preferences/local.nullarc.conf}"
+GLOBAL_OFF="${PHX_REARM_GLOBAL_OFF:-/Users/Shared/gpu/phx-off}"
 BOOT_OFF="${PHX_REARM_BOOT_OFF:-/Users/Shared/gpu/phxboot-off}"
 ZC_OFF="${PHX_REARM_ZC_OFF:-/Users/Shared/gpu/phxzc-off}"
 PHXBOOT_MARK="${PHX_REARM_PHXBOOT_MARK:-/var/db/phxboot.pending}"
@@ -31,6 +33,7 @@ SYSCTL_BIN="${PHX_REARM_SYSCTL_BIN:-/usr/sbin/sysctl}"
 IOREG_BIN="${PHX_REARM_IOREG_BIN:-/usr/sbin/ioreg}"
 PGREP_BIN="${PHX_REARM_PGREP_BIN:-/usr/bin/pgrep}"
 NVRAM_BIN="${PHX_REARM_NVRAM_BIN:-/usr/sbin/nvram}"
+OSASCRIPT_BIN="${PHX_REARM_OSASCRIPT_BIN:-/usr/bin/osascript}"
 
 V2_TOOL=""
 V2_CONFIG=""
@@ -57,9 +60,31 @@ sget() {
     "$SYSCTL_BIN" -n "$1" 2>/dev/null || echo ""
 }
 
+online_displays() {
+    # Echo the current main ID so a different online panel cannot mask a lost display.
+    local out
+    out="$("$V2_PYTHON" -B -c '
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[1:], timeout=2).returncode)
+except (OSError, subprocess.TimeoutExpired):
+    sys.exit(1)
+' "$OSASCRIPT_BIN" -l JavaScript -e 'ObjC.import("CoreGraphics");
+var main = $.CGMainDisplayID();
+var count = Ref();
+var rc = $.CGGetOnlineDisplayList(0, null, count);
+var ready = rc === 0 && count[0] > 0 && main !== 0 &&
+    $.CGDisplayIsOnline(main) == 1 && $.CGDisplayIsActive(main) == 1 &&
+    $.CGDisplayIsBuiltin(main) == 1 && $.CGDisplayIsAsleep(main) == 0 &&
+    $.CGDisplayPixelsWide(main) > 0 && $.CGDisplayPixelsHigh(main) > 0;
+rc !== 0 ? -1 : (ready ? main : 0);' 2>/dev/null)" || return 1
+    is_int "$out" && [ "$out" -gt 0 ] || return 1
+    echo "$out"
+}
+
 count_ws_reports() {
     local n=0 f
-    [ -d "$DR" ] || { echo 0; return 0; }
+    [ -d "$DR" ] && [ -r "$DR" ] || return 1
     for f in "$DR"/WindowServer[-_]*.ips "$DR"/WindowServer[-_]*.spin; do
         [ -f "$f" ] || continue
         n=$((n + 1))
@@ -125,7 +150,7 @@ v2_boot_state_transient() {
 # retried every 2s, sharing the remaining WAIT_MAX_S budget via `waited`, re-checking
 # BOOT_OFF/M2_FLAG each round. Terminal failures never retry.
 v2_gate() {
-    if [ "$V2_MODE" = "refuse" ]; then
+    if [ "$V2_MODE" = "refuse" ] || { [ "$V2_MODE" = "v2" ] && ! v2_gate_present; }; then
         log "v2 gate: unusable gate path $V2_GATE; skipping M2 re-arm"
         return 1
     fi
@@ -133,9 +158,9 @@ v2_gate() {
         log "v2 gate: no v2 startup gate configured; proceeding"
         return 0
     fi
-    local rc out waiting=0
+    local rc out evidence waiting=0
     while :; do
-        if [ -e "$BOOT_OFF" ]; then
+        if [ -e "$BOOT_OFF" ] || [ -e "$GLOBAL_OFF" ]; then
             log "phxboot-off appeared during v2 gate wait: skipping M2 re-arm"
             return 1
         fi
@@ -162,7 +187,24 @@ v2_gate() {
         sleep 2
         waited=$((waited + 2))
     done
-    log "v2 gate: boot-state ready after ${waited}s: $out"
+    # Match this session to the runner that released the hold. A respawned
+    # WindowServer can be stable for 15 seconds yet belong to a failed boot.
+    if ! evidence="$("$V2_PYTHON" -B -c '
+import json, sys
+state = json.load(sys.stdin)
+ws = state.get("window_server_metal") or {}
+if (state.get("state") != "ready" or state.get("desktop") != "m2" or state.get("outcome") != "started"
+        or ws.get("ready") is not True or ws.get("metal") is not True or ws.get("headless") != 0
+        or ws["head0_after"] <= ws["head0_before"] or type(ws.get("failed")) is not int
+        or (ws.get("scaled") == 1 and (ws.get("latched") != 1 or not ws.get("handed")))):
+    sys.exit(1)
+print(ws["pid"], ws["main"], ws["reports"], ws["failed"])
+' <<<"$out")"; then
+        log "v2 gate: missing current M2 Metal handoff"
+        return 1
+    fi
+    read -r ws_before main_before reports_before failed_before <<<"$evidence"
+    log "v2 gate: M2 ready for WindowServer $ws_before"
     out="$("$V2_PYTHON" -B "$V2_TOOL" --config "$V2_CONFIG" --pm-ready 2>&1)"; rc=$?
     if [ "$rc" -ne 0 ]; then
         log "v2 gate: --pm-ready rc=$rc: $out; skipping M2 re-arm"
@@ -208,6 +250,10 @@ fi
 
 # Resolve the v2 gate once, before waiting on hardware.
 if ! v2_gate_present; then
+    if [ -e "$(dirname "$V2_GATE")/phx_v2_startup.py" ]; then
+        log "v2 startup installed but gate absent: skipping M2 re-arm"
+        exit 0
+    fi
     V2_MODE="legacy"
 elif load_v2_gate; then
     log "v2 gate configured: tool=$V2_TOOL config=$V2_CONFIG"
@@ -216,130 +262,106 @@ else
     log "WARN: unusable v2 gate path $V2_GATE: M2 re-arm will be skipped"
 fi
 
-# ---- wait until this boot is fully up on M2 (and zero-copy is settled) ----
-waited=0
-ready=0
-while [ "$waited" -lt "$WAIT_MAX_S" ]; do
-    if [ -e "$BOOT_OFF" ]; then
-        log "phxboot-off appeared during wait: skipping M2 re-arm"
-        exit 0
-    fi
-    if [ ! -e "$M2_FLAG" ]; then
-        log "opt-in $M2_FLAG disappeared during wait: leaving single-shot M2 semantics"
-        exit 0
-    fi
+opted_in() {
+    [ -e "$M2_FLAG" ] && [ ! -e "$BOOT_OFF" ] && [ ! -e "$GLOBAL_OFF" ]
+}
 
-    iop_ok="$(sget debug.nvaccel_iop_ok)"
-    surf="$(sget debug.phx_surfshare)"
-    flip="$(sget debug.nvaccel_iop_flip)"
+hardware_ready() {
+    [ ! -e "$PHXBOOT_MARK" ] && [ ! -e "$ZC_MARK" ] || return 1
+    [ "$(sget debug.phxfb_hold)" = 0 ] && [ "$(sget debug.nmxaccel_headless)" = 0 ] || return 1
+    [ "$(sget debug.nvaccelfb)" = 1 ] && [ "$(sget debug.nvaccel_iop)" = 1 ] || return 1
+    [ "$(sget debug.phxagdc)" = 1 ] || return 1
+    local frames registered piped published zc
+    frames="$(sget debug.nvaccel_iop_ok_h0)"
+    registered="$(sget debug.nvaccel_heads_registered)"
+    piped="$(sget debug.nvaccel_heads_piped)"
+    published="$(sget debug.nvaccel_heads_published)"
+    is_int "$frames" && [ "$frames" -gt 0 ] || return 1
+    is_int "$registered" && is_int "$piped" && is_int "$published" || return 1
+    (( registered > 0 && piped > 0 && published > 0 && (registered & piped & published & 1) )) || return 1
+    "$IOREG_BIN" -rc PhxAMDFB -d2 2>/dev/null | grep -q IOFramebufferUserClient || return 1
+    "$IOREG_BIN" -rc NMXAccel -d0 2>/dev/null | grep -q NMXAccel || return 1
     zc="$(sget debug.phxfb_zerocopy)"
-
-    # When zero-copy is enabled (not opted out and the sysctl exists), wait for
-    # phx-zerocopy.sh to have enabled AND stabilized it (1/1/1) before re-arming.
-    zc_ok=1
-    if [ ! -e "$ZC_OFF" ] && [ -n "$zc" ]; then
-        if [ "$zc" = "1" ] && [ "$surf" = "1" ] && [ "$flip" = "1" ]; then
-            zc_ok=1
-        else
-            zc_ok=0
-        fi
+    if [ ! -e "$ZC_OFF" ] && [ -n "$zc" ] && [ "$zc_enabled" = 1 ]; then
+        [ "$zc" = 1 ] && [ "$(sget debug.phx_surfshare)" = 1 ] &&
+            [ "$(sget debug.nvaccel_iop_flip)" = 1 ] || return 1
     fi
+}
 
-    if [ ! -e "$PHXBOOT_MARK" ] && [ ! -e "$ZC_MARK" ] \
-        && "$PGREP_BIN" -qx WindowServer 2>/dev/null \
-        && "$IOREG_BIN" -rc PhxAMDFB -d0 2>/dev/null | grep -q PhxAMDFB \
-        && "$IOREG_BIN" -rc NMXAccel -d0 2>/dev/null | grep -q NMXAccel \
-        && is_int "$iop_ok" && [ "$iop_ok" -gt 0 ] \
-        && [ "$zc_ok" = 1 ]; then
-        ready=1
-        break
+stable_session() {
+    local key value
+    opted_in && hardware_ready || return 1
+    [ "$(sget debug.nvaccel_iop_fail)" = "$failed_before" ] || return 1
+    for key in phx_hang_kills phx_uma_vram_faults phx_pm_errors phx_soft_resets phxfb_zc_faults phx_vcn_resets phx_vcn_errors; do
+        value="$(sget "debug.$key")"
+        if [ -z "$value" ]; then
+            case "$key" in
+                phxfb_zc_faults) [ -z "$(sget debug.phxfb_zerocopy)" ] && continue ;;
+                phx_vcn_resets|phx_vcn_errors) [ -z "$(sget debug.phx_vcn_decodes)" ] && continue ;;
+            esac
+        fi
+        if [ "$value" != 0 ]; then
+            log "fault check failed: debug.$key=$value"
+            return 1
+        fi
+    done
+    [ "$V2_MODE" = legacy ] || [ -f "$V2_GATE" ] || return 1
+    [ "$(online_displays)" = "$main_before" ] &&
+        [ "$(count_ws_reports)" = "$reports_before" ] &&
+        [ "$("$PGREP_BIN" -x WindowServer 2>/dev/null)" = "$ws_before" ] && opted_in
+}
+
+# Do not open a CG connection while the panel is still held for the v2 runner.
+zc_enabled=1
+if [ -r "$CONF" ] && grep -Eq '^[[:space:]]*ZEROCOPY_ENABLE[[:space:]]*=[[:space:]]*0[[:space:]]*(#.*)?$' "$CONF"; then
+    zc_enabled=0
+fi
+waited=0
+while ! hardware_ready; do
+    if ! opted_in || [ "$waited" -ge "$WAIT_MAX_S" ]; then
+        log "M2 not active/ready after ${waited}s: skipping re-arm"
+        exit 0
     fi
     sleep 2
     waited=$((waited + 2))
 done
-
-if [ "$ready" != 1 ]; then
-    log "INFO: M2 not active/ready after ${waited}s; skipping re-arm (leaving phxfb-boot unset)"
-    exit 0
+opted_in || exit 0
+if [ "$V2_MODE" = legacy ]; then
+    ws_before="$("$PGREP_BIN" -x WindowServer 2>/dev/null)" || exit 0
+    reports_before="$(count_ws_reports)" || exit 0
+    main_before="$(online_displays)" || exit 0
+    failed_before="$(sget debug.nvaccel_iop_fail)"
+else
+    v2_gate || exit 0
 fi
+is_int "$ws_before" && [ "$ws_before" -gt 0 ] || exit 1
+is_int "$main_before" && [ "$main_before" -gt 0 ] || exit 1
+is_int "$reports_before" && [ "$reports_before" -ge 0 ] || exit 1
+is_int "$failed_before" && [ "$failed_before" -ge 0 ] || exit 1
 
-if [ -e "$BOOT_OFF" ]; then
-    log "phxboot-off appeared during wait: skipping M2 re-arm"
-    exit 0
-fi
-if [ ! -e "$M2_FLAG" ]; then
-    log "opt-in $M2_FLAG disappeared during wait: leaving single-shot M2 semantics"
-    exit 0
-fi
-
-log "M2 ready after ${waited}s: iop_ok=$iop_ok zc=$zc surfshare=$surf iop_flip=$flip"
-
-# ---- gate on this boot's v2 startup (only when a gate path is present) ----
-if v2_gate_present; then
-    if ! v2_gate; then
-        log "v2 gate skipped M2 re-arm"
-        exit 0
-    fi
-fi
-
-# ---- stabilization window: only arm a boot that stays healthy ----
-ws_before="$("$PGREP_BIN" -x WindowServer 2>/dev/null | head -n1 || true)"; ws_before="${ws_before:-0}"
-ips_before="$(count_ws_reports)"; ips_before="${ips_before:-0}"
-zc_before="$(sget debug.phxfb_zc_faults)"; zc_before="${zc_before:-0}"
-hang_before="$(sget debug.phx_hang_kills)"; hang_before="${hang_before:-0}"
-uma_before="$(sget debug.phx_uma_vram_faults)"; uma_before="${uma_before:-0}"
-
-if [ "$zc_before" != "0" ] || [ "$hang_before" != "0" ] || [ "$uma_before" != "0" ]; then
-    log "WARN: skipping M2 re-arm due to non-zero pre-existing faults (zc=$zc_before hang=$hang_before uma=$uma_before)"
-    exit 0
-fi
-
-log "stabilizing ${STABLE_S}s: ws=$ws_before wsreports=$ips_before zc_faults=$zc_before hang=$hang_before uma=$uma_before"
-
+# A static login window may have zero flips. Check continuity throughout the window.
+log "stabilizing ${STABLE_S}s: ws=$ws_before main=$main_before zc_flips=$(sget debug.phxfb_zc_flips)"
 remaining="$STABLE_S"
-while [ "$remaining" -gt 0 ]; do
-    step=5
-    [ "$remaining" -lt 5 ] && step="$remaining"
+while :; do
+    # Synchronous flips can now be ready before phase 4 starts its own guard window.
+    # Restart the entire stability interval once that transaction has finished.
+    if [ -e "$ZC_MARK" ]; then
+        opted_in && [ "$waited" -lt "$WAIT_MAX_S" ] || exit 0
+        sleep 2
+        waited=$((waited + 2))
+        remaining="$STABLE_S"
+        continue
+    fi
+    if ! stable_session; then
+        log "ERROR: stabilization guard failed before M2 re-arm"
+        exit 1
+    fi
+    [ "$remaining" -gt 0 ] || break
+    step=2
+    [ "$remaining" -lt 2 ] && step="$remaining"
     sleep "$step"
     remaining=$((remaining - step))
-    if [ -e "$BOOT_OFF" ]; then
-        log "phxboot-off appeared during stabilization: skipping M2 re-arm"
-        exit 0
-    fi
-    if [ ! -e "$M2_FLAG" ]; then
-        log "opt-in $M2_FLAG disappeared during stabilization: leaving single-shot M2 semantics"
-        exit 0
-    fi
 done
-
-ws_after="$("$PGREP_BIN" -x WindowServer 2>/dev/null | head -n1 || true)"; ws_after="${ws_after:-0}"
-ips_after="$(count_ws_reports)"; ips_after="${ips_after:-0}"
-zc_after="$(sget debug.phxfb_zc_faults)"; zc_after="${zc_after:-0}"
-hang_after="$(sget debug.phx_hang_kills)"; hang_after="${hang_after:-0}"
-uma_after="$(sget debug.phx_uma_vram_faults)"; uma_after="${uma_after:-0}"
-
-trip=""
-[ "$ws_after" != "$ws_before" ] && trip="$trip ws=$ws_before->$ws_after"
-if is_int "$ips_after" && is_int "$ips_before" && [ "$ips_after" -gt "$ips_before" ]; then
-    trip="$trip wsreports=$ips_before->$ips_after"
-fi
-[ "$zc_after" != "0" ] && trip="$trip zc_faults=$zc_after"
-if is_int "$hang_after" && is_int "$hang_before" && [ "$hang_after" -gt "$hang_before" ]; then
-    trip="$trip hang=$hang_before->$hang_after"
-fi
-if is_int "$uma_after" && is_int "$uma_before" && [ "$uma_after" -gt "$uma_before" ]; then
-    trip="$trip uma=$uma_before->$uma_after"
-fi
-
-# Re-verify the M2 desktop is still the one we are about to re-arm.
-"$PGREP_BIN" -qx WindowServer 2>/dev/null || trip="$trip windowserver=gone"
-"$IOREG_BIN" -rc PhxAMDFB -d0 2>/dev/null | grep -q PhxAMDFB || trip="$trip phxamdfb=gone"
-"$IOREG_BIN" -rc NMXAccel -d0 2>/dev/null | grep -q NMXAccel || trip="$trip nmxaccel=gone"
-
-if [ -n "$trip" ]; then
-    log "ERROR: stabilization guard failed before M2 re-arm ($trip)"
-    exit 1
-fi
 
 # ---- arm NVRAM: only now, on a verified stable M2 boot ----
 if [ "$DRY_RUN" = "1" ]; then
@@ -347,15 +369,19 @@ if [ "$DRY_RUN" = "1" ]; then
     exit 0
 fi
 
-"$NVRAM_BIN" phxfb-boot=1 || log "WARN: nvram phxfb-boot=1 returned non-zero"
-"$NVRAM_BIN" IONVRAM-FORCESYNCNOW-PROPERTY=phxfb || log "WARN: IONVRAM-FORCESYNCNOW-PROPERTY=phxfb returned non-zero"
-sync
-
-readback="$("$NVRAM_BIN" phxfb-boot 2>/dev/null || true)"
-if printf '%s' "$readback" | grep -q '1'; then
-    log "M2 REARM OK: phxfb-boot=1 committed (iop_ok=$(sget debug.nvaccel_iop_ok) zc=$(sget debug.phxfb_zerocopy) zc_flips=$(sget debug.phxfb_zc_flips))"
+if ! "$NVRAM_BIN" phxfb-boot=1; then
+    log "ERROR: failed to arm phxfb-boot"
+    exit 1
+fi
+if opted_in && "$NVRAM_BIN" IONVRAM-FORCESYNCNOW-PROPERTY=phxfb && sync &&
+    readback="$("$NVRAM_BIN" phxfb-boot 2>/dev/null)" &&
+    printf '%s' "$readback" | grep -Eq '^phxfb-boot[[:space:]]+1$' && opted_in; then
+    log "M2 REARM OK: phxfb-boot=1 committed (iop_ok=$(sget debug.nvaccel_iop_ok) zc=$(sget debug.phxfb_zerocopy) zc_flips=$(sget debug.phxfb_zc_flips) main=$main_before)"
     exit 0
 fi
 
-log "ERROR: readback did not confirm phxfb-boot=1: $readback"
+log "ERROR: M2 commit not verified, disarming"
+"$NVRAM_BIN" -d phxfb-boot
+"$NVRAM_BIN" IONVRAM-FORCESYNCNOW-PROPERTY=phxfb
+sync
 exit 1

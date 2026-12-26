@@ -31,6 +31,7 @@ UNIFIED_CONF_DEFAULTS: dict[str, Any] = {
     "STARTUP_ENABLE": 1,
     "STARTUP_CONFIG": "/Users/Shared/phx-v2/startup/startup-config.m2.json",
     "STARTUP_IN_KERNEL_BOOT": 1,
+    "DRR_ENABLE": 0,
     "ZEROCOPY_ENABLE": 1,
     "ZEROCOPY_ASYNC": 1,
     "HWCURSOR_ENABLE": 1,
@@ -54,6 +55,7 @@ UNIFIED_CONF_DEFAULTS: dict[str, Any] = {
 _CONF_INT_RANGES: dict[str, tuple[int, int]] = {
     "STARTUP_ENABLE": (0, 1),
     "STARTUP_IN_KERNEL_BOOT": (0, 1),
+    "DRR_ENABLE": (0, 1),
     "ZEROCOPY_ENABLE": (0, 1),
     "ZEROCOPY_ASYNC": (0, 1),
     "HWCURSOR_ENABLE": (0, 1),
@@ -116,6 +118,7 @@ def render_unified_conf(values: dict[str, Any] | None = None) -> str:
         f"STARTUP_ENABLE={cfg['STARTUP_ENABLE']}",
         f"STARTUP_CONFIG={cfg['STARTUP_CONFIG']}",
         f"STARTUP_IN_KERNEL_BOOT={cfg['STARTUP_IN_KERNEL_BOOT']}",
+        f"DRR_ENABLE={cfg['DRR_ENABLE']}",
         "",
         "# Phase 2: Display zero-copy + HW cursor",
         f"ZEROCOPY_ENABLE={cfg['ZEROCOPY_ENABLE']}",
@@ -190,7 +193,11 @@ LOG="${NULLARC_BOOT_LOG:-/var/log/nullarc-boot.log}"
 DRY_RUN="${NULLARC_BOOT_DRY_RUN:-0}"
 SYSCTL_BIN="${NULLARC_SYSCTL_BIN:-/usr/sbin/sysctl}"
 PYTHON_BIN="${NULLARC_PYTHON_BIN:-/usr/bin/python3}"
-PGREP_BIN="${NULLARC_PGREP_BIN:-/usr/bin/pgrep}"
+IOREG_BIN="${NULLARC_IOREG_BIN:-/usr/sbin/ioreg}"
+STAT_BIN="${NULLARC_STAT_BIN:-/usr/bin/stat}"
+NVRAM_BIN="${NULLARC_NVRAM_BIN:-/usr/sbin/nvram}"
+SHUTDOWN_BIN="${NULLARC_SHUTDOWN_BIN:-/sbin/shutdown}"
+SYNC_BIN="${NULLARC_SYNC_BIN:-/bin/sync}"
 APP_DIR="${NULLARC_APP_DIR:-/Library/Application Support/Nullarc}"
 STARTUP_PY="${NULLARC_STARTUP_PY:-/Users/Shared/phx-v2/startup/phx_v2_startup.py}"
 V2_GATE="${NULLARC_V2_GATE:-/Users/Shared/phx-v2/startup/pm-gate.conf}"
@@ -201,6 +208,7 @@ VAR_DB="${NULLARC_VAR_DB:-/var/db}"
 STARTUP_ENABLE=1
 STARTUP_CONFIG="/Users/Shared/phx-v2/startup/startup-config.m2.json"
 STARTUP_IN_KERNEL_BOOT=1
+DRR_ENABLE=0
 ZEROCOPY_ENABLE=1
 ZEROCOPY_ASYNC=1
 HWCURSOR_ENABLE=1
@@ -249,6 +257,7 @@ sget() {
     "$SYSCTL_BIN" -n "$1" 2>/dev/null || echo ""
 }
 
+
 load_conf() {
     [ -f "$CONF" ] || return 0
     local line key val
@@ -266,7 +275,7 @@ load_conf() {
             HWCURSOR_ENABLE|POWER_TUNE_ENABLE|PM_CG|PM_MODE|PM_GFX_MAX|\
             CPPC_ENABLE|CPPC_BOOST|CPPC_MIN|CPPC_MAX|CPPC_EPP|\
             PHX_SDMA_UNHALT|PHX_GFXOFF|VCN_ENABLE|VCN_ARENA_SOURCE|\
-            VCN_GPUVM_ENABLE|WAIT_MAX_S)
+            VCN_GPUVM_ENABLE|WAIT_MAX_S|DRR_ENABLE)
                 if is_int "$val"; then
                     eval "$key=$val"
                 else
@@ -284,7 +293,7 @@ load_conf() {
 check_zero_faults() {
     local oid val
     for oid in debug.phx_pm_errors debug.phx_hang_kills debug.phx_soft_resets \
-               debug.phx_uma_vram_faults debug.phxfb_zc_faults debug.phx_vcn_resets; do
+               debug.phx_uma_vram_faults debug.phxfb_zc_faults debug.phx_vcn_resets debug.phx_vcn_errors; do
         val="$(sget "$oid")"
         if [ -n "$val" ] && [ "$val" != "0" ]; then
             log "WARN: non-zero pre-flight fault $oid=$val"
@@ -294,23 +303,71 @@ check_zero_faults() {
     return 0
 }
 
-verify_v2_gate() {
-    if [ ! -f "$V2_GATE" ]; then
-        log "v2 gate absent ($V2_GATE): continuing in legacy mode"
-        return 0
+v2_gate_matches() {
+    if [ ! -f "$V2_GATE" ] || [ ! -r "$V2_GATE" ] ||
+        ! grep -Fxq "PHX_V2_GATE_TOOL=$STARTUP_PY" "$V2_GATE" ||
+        ! grep -Fxq "PHX_V2_GATE_CONFIG=$STARTUP_CONFIG" "$V2_GATE"; then
+        log "v2 gate absent or inconsistent ($V2_GATE)"
+        return 1
     fi
+    return 0
+}
+
+verify_v2_gate() {
+    v2_gate_matches || return 1
     local rc out
     out="$("$PYTHON_BIN" -B "$STARTUP_PY" --config "$STARTUP_CONFIG" --boot-state 2>&1)"; rc=$?
     if [ "$rc" -ne 0 ]; then
         log "v2 gate refused (--boot-state rc=$rc): $out"
         return 1
     fi
+    case "$out" in
+        *'"desktop": "firmware"'*)
+            log "firmware desktop: skipping DRR and zero-copy"
+            DRR_ENABLE=0
+            ZEROCOPY_ENABLE=0 ;;
+    esac
     out="$("$PYTHON_BIN" -B "$STARTUP_PY" --config "$STARTUP_CONFIG" --pm-ready 2>&1)"; rc=$?
     if [ "$rc" -ne 0 ]; then
         log "v2 gate refused (--pm-ready rc=$rc): $out"
         return 1
     fi
     return 0
+}
+
+prelogin() {
+    local user
+    user="$("$STAT_BIN" -f %Su /dev/console 2>/dev/null)" || return 1
+    case "$user" in
+        root|_mbsetupuser|loginwindow|_windowserver) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Only a fresh, journaled M2 failure can return 76. A consumed shot may already
+# be absent. A failed read does not establish that the next boot is safe.
+m2_fail() {
+    local readback rc
+    [ "$DRY_RUN" = 0 ] && [ ! -e "$GPU_DIR/phx-off" ] && [ ! -e "$GPU_DIR/phxboot-off" ] || return 1
+    "$IOREG_BIN" -rc PhxAMDFB -d0 2>/dev/null | grep -q 'class PhxAMDFB' || return 1
+    prelogin || { log "console is active or unknown: skipping automatic recovery"; return 1; }
+    log "M2 handoff failed: disarming before firmware recovery"
+    rm -f "$GPU_DIR/phxboot-m2" || return 1
+    "$SYSCTL_BIN" -w debug.phxfb_zerocopy=0 >/dev/null 2>&1 || true
+    "$SYSCTL_BIN" -w debug.nvaccel_iop_flip=0 >/dev/null 2>&1 || true
+    "$SYSCTL_BIN" -w debug.phxagdc=0 >/dev/null 2>&1 || log "AGDC disable failed"
+    "$NVRAM_BIN" -d phxfb-boot 2>/dev/null || true
+    "$NVRAM_BIN" IONVRAM-FORCESYNCNOW-PROPERTY=phxfb || return 1
+    "$SYNC_BIN" || return 1
+    readback="$("$NVRAM_BIN" phxfb-boot 2>&1)"; rc=$?
+    if [ "$rc" -ne 1 ] || [[ "$readback" != *"not found"* ]]; then
+        log "cannot confirm phxfb-boot is absent: suppressing reboot"
+        return 1
+    fi
+    [ ! -e "$GPU_DIR/phxboot-m2" ] && [ ! -e "$GPU_DIR/phx-off" ] && [ ! -e "$GPU_DIR/phxboot-off" ] || return 1
+    prelogin || return 1
+    log "M2 disarmed: rebooting to firmware"
+    "$SHUTDOWN_BIN" -r now
 }
 
 run_phase() {
@@ -340,14 +397,30 @@ fi
 if [ "$STARTUP_ENABLE" = "1" ] && [ ! -e "$GPU_DIR/phxboot-off" ]; then
     if [ -e "$VAR_DB/phxboot.pending" ]; then
         log "ERROR: crash-loop marker $VAR_DB/phxboot.pending present; skipping startup"
-    elif [ -f "$STARTUP_PY" ] && [ -f "$STARTUP_CONFIG" ]; then
-        if [ "$STARTUP_IN_KERNEL_BOOT" = "1" ]; then
-            run_phase "v2-startup" "$PYTHON_BIN" -B "$STARTUP_PY" --config "$STARTUP_CONFIG" --in-kernel-boot
-        else
-            run_phase "v2-startup" "$PYTHON_BIN" -B "$STARTUP_PY" --config "$STARTUP_CONFIG"
+        exit 0
+    fi
+    if [ ! -f "$STARTUP_PY" ] || [ ! -f "$STARTUP_CONFIG" ]; then
+        log "WARN: startup runner or config absent; skipping startup"
+        exit 0
+    fi
+    args=(--config "$STARTUP_CONFIG" --firmware-fallback)
+    if [ "$STARTUP_IN_KERNEL_BOOT" = "1" ]; then
+        args+=(--in-kernel-boot)
+    fi
+    # A scaled HiDPI mode needs a latched surface within 2 s of mode publication.
+    # The runner handles synchronous scanout while observing the post-release window.
+    if [ "$ZEROCOPY_ENABLE" = 1 ] && [ -x "$APP_DIR/phx-zerocopy.sh" ] &&
+        [ ! -e "$GPU_DIR/phxzc-off" ] && [ ! -e "$VAR_DB/phxzc.pending" ] && v2_gate_matches; then
+        args+=(--m2-scaled-scanout)
+    fi
+    run_phase "v2-startup" "$PYTHON_BIN" -B "$STARTUP_PY" "${args[@]}"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log "startup refused (rc=$rc): stopping before DRR, PM, VCN and zero-copy"
+        if [ "$rc" = 76 ]; then
+            m2_fail || log "firmware recovery did not request a reboot"
         fi
-    else
-        log "WARN: startup runner or config absent; skipping phase 1"
+        exit "$rc"
     fi
 else
     log "phase 1 (v2-startup) disabled or phxboot-off active"
@@ -355,13 +428,24 @@ fi
 
 # Gate remaining hardware-mutating phases on v2 gate + 0-fault precheck
 if [ "$DRY_RUN" != "1" ]; then
-    if ! verify_v2_gate; then
-        log "v2 gate not ready; skipping zerocopy, power-tune GPU PM, and VCN"
+    if [ -e "$GPU_DIR/phx-off" ] || [ -e "$GPU_DIR/phxboot-off" ] || ! verify_v2_gate; then
+        log "v2 gate not ready; skipping DRR, power-tune, VCN and zero-copy"
         exit 0
     fi
     if ! check_zero_faults; then
         log "pre-flight faults detected; failing closed before zerocopy/VCN"
         exit 0
+    fi
+fi
+
+# Display refresh mode table (Item #81 DRR 60/120Hz twins)
+if [ "${DRR_ENABLE:-0}" = "1" ] && [ ! -e "$GPU_DIR/phxdrr-off" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+        log "DRY_RUN [display]: debug.phxfb_drr=1"
+    elif "$SYSCTL_BIN" -w debug.phxfb_drr=1 >/dev/null 2>&1; then
+        log "display: debug.phxfb_drr=1 enabled"
+    else
+        log "WARN: debug.phxfb_drr=1 failed"
     fi
 fi
 

@@ -817,12 +817,146 @@ class TestNullArcCtl(unittest.TestCase):
         for marker in ("phx-off", "phxboot-off", "phxzc-off", "phxpm-off", "phxvcn-off",
                        "phxboot.pending", "phxzc.pending", "phxvcn.pending", "--boot-state", "--pm-ready"):
             self.assertIn(marker, script_text)
+        # WindowServer owns the M2 handoff after the v2 runner releases its hold.
+        # The orchestrator must never restart it based on a transient offline-display log.
+        self.assertNotIn("kickstart -k system/com.apple.WindowServer", script_text)
+
+        rearm_text = (REPO_ROOT / "tools" / "launchd" / "phx-m2-rearm.sh").read_text(encoding="utf-8")
+        self.assertIn("online_displays", rearm_text)
+        self.assertNotIn("ws_offline_log", rearm_text)
+        self.assertNotIn("windowserver-offline-log", rearm_text)
 
         # Doctor should also accept consolidated unified daemon cleanly
         doc_rep = inspect_ops.run_doctor(runner)
         ld_chk = {c["name"]: c for c in doc_rep["checks"]}["launchdaemons"]
         self.assertEqual(ld_chk["status"], "PASS")
         self.assertTrue(ld_chk["details"]["unified_daemon_installed"])
+
+    def fake_command(self, name: str, body: str) -> str:
+        path = self.tmp / name
+        path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    def test_orchestrator_stops_on_failure_and_only_reboots_after_disarm(self) -> None:
+        script = self.tmp / "boot.sh"
+        script.write_text(lifecycle_ops.render_orchestrator_script())
+        record = self.tmp / "calls"
+        flag = self.tmp / "phxboot-m2"
+        config = self.tmp / "config.json"
+        config.touch()
+        conf = self.tmp / "boot.conf"
+        conf.write_text(f"STARTUP_CONFIG={config}\nDRR_ENABLE=1\n")
+        startup = self.tmp / "startup.py"
+        gate = self.tmp / "pm-gate.conf"
+        gate.write_text(f"PHX_V2_GATE_TOOL={startup}\nPHX_V2_GATE_CONFIG={config}\n")
+        startup.write_text('''import json, os, sys
+if "--boot-state" in sys.argv:
+    print(json.dumps({"desktop": os.getenv("DESKTOP", "m2")}))
+elif "--pm-ready" not in sys.argv:
+    assert "--firmware-fallback" in sys.argv and "--in-kernel-boot" in sys.argv
+    assert ("--m2-scaled-scanout" in sys.argv) == (os.environ["SCALED"] == "1")
+    sys.exit(int(os.environ["START_RC"]))
+''')
+        for phase in ("power-tune", "vcn", "zerocopy"):
+            self.fake_command(f"phx-{phase}.sh", f'echo {phase} >>"$CALLS"')
+        sysctl = self.fake_command("sysctl", '''
+if [ "$1" = -n ]; then echo 0; else echo "$2" >>"$CALLS"; fi''')
+        nvram = self.fake_command("nvram", '''
+echo "nvram $*" >>"$CALLS"
+if [ "$1" = phxfb-boot ]; then echo "$READBACK" >&2; exit 1; fi''')
+        env = dict(os.environ, CALLS=str(record), NULLARC_GPU_DIR=str(self.tmp), NULLARC_VAR_DB=str(self.tmp),
+                   NULLARC_APP_DIR=str(self.tmp), NULLARC_BOOT_CONF=str(conf), NULLARC_BOOT_LOG=str(self.tmp / "log"),
+                   NULLARC_V2_GATE=str(gate), NULLARC_STARTUP_PY=str(startup), NULLARC_PYTHON_BIN=sys.executable,
+                   NULLARC_SYSCTL_BIN=sysctl, NULLARC_NVRAM_BIN=nvram, NULLARC_BOOT_DRY_RUN="0",
+                   NULLARC_STAT_BIN=self.fake_command("stat", 'echo "$CONSOLE"'),
+                   NULLARC_SYNC_BIN=self.fake_command("sync", 'echo sync >>"$CALLS"'),
+                   NULLARC_IOREG_BIN=self.fake_command("ioreg", 'echo "class $PANEL"'),
+                   NULLARC_SHUTDOWN_BIN=self.fake_command("shutdown", 'echo "reboot $*" >>"$CALLS"'))
+
+        def run(rc=76, console="root", panel="PhxAMDFB", readback="not found", desktop="m2", dry="0", scaled="1"):
+            flag.touch()
+            record.write_text("")
+            case = dict(env, START_RC=str(rc), CONSOLE=console, PANEL=panel, READBACK=readback,
+                        DESKTOP=desktop, NULLARC_BOOT_DRY_RUN=dry, SCALED=scaled)
+            result = subprocess.run(["/bin/bash", str(script)], env=case, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0 if dry == "1" else rc, result.stdout + result.stderr)
+            return record.read_text().splitlines()
+
+        self.assertEqual(run(), ["debug.phxfb_zerocopy=0", "debug.nvaccel_iop_flip=0", "debug.phxagdc=0",
+                                 "nvram -d phxfb-boot", "nvram IONVRAM-FORCESYNCNOW-PROPERTY=phxfb", "sync",
+                                 "nvram phxfb-boot", "reboot -r now"])
+        self.assertFalse(flag.exists())
+        self.assertNotIn("reboot -r now", run(readback="permission denied"))
+        self.assertEqual(run(rc=75), [])
+        self.assertEqual(run(dry="1"), [])
+        self.assertEqual(run(panel="IONDRVFramebuffer"), [])
+        self.assertEqual(run(console="user"), [])
+        self.assertTrue(flag.exists())
+        self.assertEqual(run(rc=0, desktop="firmware"), ["power-tune", "vcn"])
+        self.assertEqual(run(rc=0), ["debug.phxfb_drr=1", "power-tune", "vcn", "zerocopy"])
+        off = self.tmp / "phxzc-off"
+        off.touch()
+        self.assertEqual(run(rc=0, scaled="0"), ["debug.phxfb_drr=1", "power-tune", "vcn"])
+        off.unlink()
+        gate.write_text("invalid")
+        self.assertEqual(run(rc=0, scaled="0"), [])
+
+    def test_rearm_requires_uninterrupted_session_even_with_static_desktop(self) -> None:
+        marker = self.tmp / "phxboot-m2"
+        marker.touch()
+        tool = self.tmp / "startup.py"
+        tool.write_text('''import json, os, sys
+if "--boot-state" in sys.argv:
+    ws = {"pid": 333, "main": 42, "reports": 0, "metal": True, "headless": 0,
+          "ready": os.environ["CASE"] != "unverified", "head0_before": 0, "head0_after": 3,
+          "failed": 0, "scaled": 1, "handed": 2, "latched": int(os.environ["CASE"] != "unlatched")}
+    print(json.dumps({"state": "ready", "desktop": "m2", "outcome": "started", "window_server_metal": ws}))
+''')
+        tool.chmod(0o755)
+        conf = self.tmp / "boot.conf"
+        conf.write_text("ZEROCOPY_ENABLE=1\n")
+        gate = self.tmp / "gate.conf"
+        gate.write_text(f"PHX_V2_GATE_TOOL={tool}\nPHX_V2_GATE_CONFIG={conf}\n")
+        sysctl = self.fake_command("sysctl", '''case "$2" in
+    *bootargs) echo '' ;;
+    *nvaccel_iop_fail) [ "$CASE" = rejected ] && [ -f "$TEST_DIR/seen" ] && echo 40 || echo 0 ;;
+    *phx_vcn_errors) [ "$CASE" = fault ] && echo 1 || echo 0 ;;
+    *hold|*headless|*flips|*faults|*resets|*errors|*kills|*safeboot) echo 0 ;;
+    *) echo 1 ;;
+esac''')
+        display = self.fake_command("cg", '''
+if [ -f "$TEST_DIR/seen" ]; then
+    case "$CASE" in
+        offline) echo 0; exit 0 ;;
+        report) touch "$TEST_DIR/WindowServer-test.ips" ;;
+        switch) touch "$TEST_DIR/phx-off" ;;
+        pid) touch "$TEST_DIR/new-pid" ;;
+    esac
+fi
+touch "$TEST_DIR/seen"
+echo 42''')
+        self.fake_command("sleep", "exit 0")
+        env = dict(os.environ, TEST_DIR=str(self.tmp), PATH=str(self.tmp) + os.pathsep + os.environ["PATH"],
+                   PHX_REARM_M2_FLAG=str(marker), PHX_REARM_CONF=str(conf), PHX_REARM_V2_GATE=str(gate),
+                   PHX_REARM_GLOBAL_OFF=str(self.tmp / "phx-off"), PHX_REARM_BOOT_OFF=str(self.tmp / "boot-off"),
+                   PHX_REARM_ZC_OFF=str(self.tmp / "zc-off"), PHX_REARM_DR=str(self.tmp),
+                   PHX_REARM_ZC_MARK=str(self.tmp / "zc"), PHX_REARM_PHXBOOT_MARK=str(self.tmp / "pending"),
+                   PHX_REARM_LOG=str(self.tmp / "log"), PHX_REARM_V2_PYTHON=sys.executable,
+                   PHX_REARM_WAIT_MAX="0", PHX_REARM_STABLE_S="4", PHX_REARM_DRY_RUN="1",
+                   PHX_REARM_SYSCTL_BIN=sysctl, PHX_REARM_OSASCRIPT_BIN=display,
+                   PHX_REARM_IOREG_BIN=self.fake_command("ioreg", "echo IOFramebufferUserClient NMXAccel"),
+                   PHX_REARM_NVRAM_BIN=self.fake_command("nvram", 'touch "$TEST_DIR/wrote"'),
+                   PHX_REARM_PGREP_BIN=self.fake_command("pgrep", '[ -f "$TEST_DIR/new-pid" ] && echo 444 || echo 333'))
+        script = REPO_ROOT / "tools/launchd/phx-m2-rearm.sh"
+        for case in ("stable", "offline", "pid", "report", "fault", "switch", "unverified", "unlatched", "rejected"):
+            with self.subTest(case=case):
+                for file in ("seen", "new-pid", "WindowServer-test.ips", "phx-off"):
+                    (self.tmp / file).unlink(missing_ok=True)
+                result = subprocess.run(["/bin/bash", str(script)], env=dict(env, CASE=case),
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual("DRY_RUN: nvram" in result.stdout, case == "stable", result.stdout + result.stderr)
+                self.assertFalse((self.tmp / "wrote").exists())
 
     def test_cli_mutating_subcommands_default_to_dry_run(self) -> None:
         """Verify CLI parser defaults to dry-run (apply=False) for every mutating subcommand."""

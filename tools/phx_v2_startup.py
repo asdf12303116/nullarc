@@ -27,8 +27,9 @@ The startup contract this tool enforces, in the order the live build-36 acceptan
                  PhxAMDFB is the M2 panel whose busy hold the supervised phxboot.sh owns, so `auto` fails
                  closed before bring-up (open target panel, released or unreadable hold, or the unsupported
                  M2 window are refused, never claimed). The explicit `desktop: "m2"` entry instead admits
-                 ONLY a PhxAMDFB panel, waits for the AuxKC framebuffer, and after the verified claim
-                 performs the audited display arming and releases the GPUWrangler hold itself;
+                 a PhxAMDFB panel, waits for the AuxKC framebuffer, and after the verified claim
+                 performs the audited display arming and releases the GPUWrangler hold itself. The unified
+                 job also opts into --firmware-fallback for a consumed shot with an open firmware panel;
     claim     -- the accelerator is claimed once per boot, inside the PRE-LOGIN window proven for the
                  observed desktop: on the firmware framebuffer its OWN panel client must be open, the console
                  must be readable and not a logged-in desktop, and the phxboot-off kill switch absent.
@@ -60,7 +61,10 @@ Safety properties:
     clients, and the panel/present waits repeat all of it. It writes only the audited
     arming sysctls, never re-arms the one-shot NVRAM flag and never retries in a boot. Each arming write is
     guarded by a fresh `debug.phxfb_hold`/boot-budget read, and the budget can never exceed 90 s of the
-    kernel's 120 s hold.
+    kernel's 120 s hold. After release, observe the same WindowServer and display for 20 s. The unified
+    HiDPI path prepares synchronous flips after the first native present, before macOS changes mode.
+    Require nonblank head 0 presents, latched scaled frames when applicable and AMD Metal. In unified mode
+    exit 76 requests one firmware recovery only for a fresh confirmed failure.
   * Item #77 in-kernel bring-up (`in_kernel_boot` config key or `--in-kernel-boot`): the QUEUES
     phase runs the kernel's own selector 129 `stage-fw` and then selector 128 `boot` (claim uses
     selector 128 op CLAIM); identity is read from `phx_boot_bringup layout` plus ioreg, faults from
@@ -78,8 +82,9 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 TOOL = "phx-v2-startup/2"
@@ -163,11 +168,56 @@ M2_ARM_SEQUENCE = (
 M2_ARM_OPTIONAL = frozenset({"debug.phxfb_zerocopy"})
 # After the arm, these must read back before the hold may be released.
 M2_ARM_READBACK = ("debug.nvaccelfb", "debug.nvaccel_iop", "debug.phxagdc")
+# Match the three settling points in tools/phxctl/phxboot.sh, while still held.
+M2_ARM_PAUSES = {("debug.nvaccelfb", 1), ("debug.nvaccelfb", 3), ("debug.phxagdc", 1)}
+# A scaled mode has 2 s to latch its first frame (phx_hidpi_present.h).
+# Native copy cannot resize a 2880x1800 surface to 2560x1600.
+M2_DISPLAY_WATCH_S = 20.0
+# logd can be slow while WindowServer is attaching; a short 4 s probe made a
+# healthy Metal handoff look unverified and turned into rc=75. Leave enough
+# room for the persisted WindowServer messages without blocking the boot.
+M2_METAL_LOG_TIMEOUT_S = 12.0
+M2_ZC_MARK = Path("/var/db/phxzc.pending")
+M2_ZC_GATES = ("debug.phx_surfshare", "debug.nvaccel_iop_flip", "debug.phxfb_zerocopy")
+M2_BLANK = "debug.nvaccel_iop_blank"
+M2_FAILED = "debug.nvaccel_iop_fail"
+M2_HANDED = "debug.phxfb_zc_scaled_handed"
+M2_ASYNC = "debug.phxfb_zc_async"
+M2_ASYNC_FLIPS = "debug.nvaccel_iop_async_flips"
+M2_ASYNC_REFUSED = "debug.nvaccel_iop_async_refused"
+M2_SCALED_REFUSED = "debug.phxfb_zc_scaled_refused"
+M2_PUBLISHED = "debug.nvaccel_heads_published"
+M2_RECOVERY_EXIT = 76
+# Only positive failures can request a firmware reboot. Unknown probes stop startup.
+M2_RECOVERY_REASONS = frozenset({
+    "m2-panel-open", "m2-hold-released", "m2-hold-restored", "m2-arming-failed",
+    "m2-release-failed", "m2-panel-not-opened", "m2-panel-closed", "m2-present-stalled",
+    "m2-present-other-head", "m2-window-server-restarted", "m2-window-server-absent",
+    "m2-window-server-reports", "m2-display-offline", "m2-display-fault", "m2-metal-failed",
+    "m2-head-counter-reset", "m2-arming-lost", "m2-claim-lost", "m2-accelerator-missing",
+    "claim-not-visible", "claim-failed", "gpu-fault", "m2-scanout-stalled",
+})
 
-# The single PCI provider this machine's panel and accelerator belong to (1002:1900, little-endian bytes as
-# `ioreg -a` reports them). The M2 probe binds every observation to THIS provider rather than to a class count.
+# A fresh CG connection avoids carrying cached display IDs across a mode change.
+M2_DISPLAY_JS = """
+ObjC.import('CoreGraphics');
+var main = $.CGMainDisplayID();
+var count = Ref();
+var rc = $.CGGetOnlineDisplayList(0, null, count);
+var ready = rc === 0 && count[0] > 0 && main !== 0 &&
+    $.CGDisplayIsOnline(main) == 1 && $.CGDisplayIsActive(main) == 1 &&
+    $.CGDisplayIsBuiltin(main) == 1 && $.CGDisplayIsAsleep(main) == 0 &&
+    $.CGDisplayPixelsWide(main) > 0 && $.CGDisplayPixelsHigh(main) > 0;
+rc !== 0 ? -1 : (ready ? main : (count[0] === 0 && main === 0 ? 0 : -1));
+"""
+
+# The single PCI provider this machine's panel and accelerator belong to (little-endian bytes as
+# `ioreg -a` reports them). Hawk Point 1002:1900 and Phoenix1 1002:15bf share the SUPPORTED gfx1103 profile
+# (Radeon 780M); the explicit M2 path accepts either, while other devices stay absent/ambiguous and fail closed.
+# The M2 probe binds every observation to THIS provider rather than to a class count.
 M2_TARGET_VENDOR = b"\x02\x10\x00\x00"
 M2_TARGET_DEVICE = b"\x00\x19\x00\x00"
+M2_TARGET_DEVICES = (M2_TARGET_DEVICE, b"\xbf\x15\x00\x00")
 # PhxAMDFB::start sets IOFBDependentID = 'PHXF' << 32 | 1 and IOFBDependentIndex = 0 (src/phxaccel/accel/phxfb.cpp).
 M2_DEPENDENT_ID = (0x50485846 << 32) | 1
 M2_DEPENDENT_INDEX = 0
@@ -203,6 +253,9 @@ DEFAULT_COMMANDS = {
     "stat": "/usr/bin/stat",
     "bash": "/bin/bash",
     "pgrep": "/usr/bin/pgrep",
+    "osascript": "/usr/bin/osascript",
+    "log": "/usr/bin/log",
+    "sample": "/usr/bin/sample",
 }
 
 
@@ -686,7 +739,7 @@ def parse_m2_topology(blob):
 
     `ioreg -a -l -r -d 2 -c IOPCIDevice` returns every PCI provider as a plist root, its services as direct
     children and their user clients one level deeper. The M2 target is the single PhxAMDFB service of the
-    single 1002:1900 provider; the startup bits come from that provider's PhxBringup child, and the display
+    single 1002:1900 or 1002:15bf provider; the startup bits come from that provider's PhxBringup child, and the display
     machine's NMXAccel is counted on the same provider. A class-count grep cannot distinguish another
     provider's head or a second PCI device, so the runner never uses one for the M2 path. The function is
     pure; `read_ok` false means the snapshot itself is unusable, not that the target is absent.
@@ -710,7 +763,7 @@ def parse_m2_topology(blob):
     result["read_ok"] = True
     providers = [entry for entry in value if entry.get("IOObjectClass") == "IOPCIDevice"
                  and entry.get("vendor-id") == M2_TARGET_VENDOR
-                 and entry.get("device-id") == M2_TARGET_DEVICE]
+                 and entry.get("device-id") in M2_TARGET_DEVICES]
     result["provider_count"] = len(providers)
     # Count every PhxAMDFB under every provider, not only the target's: a second panel is ambiguous even when
     # it belongs to another provider.
@@ -802,6 +855,8 @@ def parse_m2_panels(blob, target_id, expected_class="PhxAMDFB"):
                and child.get("IOObjectClass") == PANEL_CLIENT_CLASS]
     result["clients"] = len(clients)
     result["opened"] = bool(clients)
+    result["scaled"] = _int_property(node, "PhxFBApertureScaled")
+    result["latched"] = _int_property(node, "PhxFBHiDpiFramesLatched")
     return result
 
 
@@ -920,7 +975,8 @@ def window_disposition(window, allow_m2=False):
 
 # ---- the startup state machine ---------------------------------------------------------------------------------------
 class Startup:
-    def __init__(self, config, journal, io, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, config, journal, io, clock=time.monotonic, sleep=time.sleep,
+                 firmware_fallback=False, scaled_scanout=False):
         self.config = config
         self.journal = journal
         self.io = io
@@ -931,7 +987,11 @@ class Startup:
         self.early = None
         self.observed = {}
         self.m2 = config["desktop"] == "m2"
+        self.firmware_fallback = firmware_fallback
+        self.scaled_scanout = scaled_scanout
+        self.m2_zc_active = False
         self.m2_identity = None
+        self.m2_baseline = None
         self.m2_frames_baseline = None
         self.m2_global_baseline = None
         self.m2_window_server_pids = None
@@ -1066,6 +1126,8 @@ class Startup:
         boot_args = self.io.boot_args()
         state = check_hidpi(hidpi_state(boot_args, self.io.dt_hidpi()), self.config, boot, boot_args)
         self.observed["hidpi"] = state
+        self.scaled_scanout = (self.scaled_scanout and isinstance(boot_args, str)
+                               and "phxfbhidpitrial=1" in boot_args.split())
         self.observed["boot_args_sha256"] = sha256_text(boot_args if isinstance(boot_args, str) else "")
         self._step("hidpi", detail=state)
 
@@ -1076,8 +1138,8 @@ class Startup:
         the M2 path owned by the supervised phxboot.sh and is refused before bring-up, claim or any PM policy
         (open target panel, released/unknown hold, or the still-held supervised window). `desktop: "m2"` is the
         explicit takeover: only a PhxAMDFB panel is admitted, and it may wait for the AuxKC framebuffer to
-        publish (PhxAMDFB loads well after PhxBringup). A boot that never shows PhxAMDFB is refused, never
-        silently taken over on the firmware desktop.
+        publish (PhxAMDFB loads well after PhxBringup). Only the unified job opts into the separate
+        firmware path when an already-open firmware panel owns the desktop after a consumed shot.
         """
         self.phase = "desktop"
         started = self.clock()
@@ -1112,6 +1174,12 @@ class Startup:
                         else:
                             raise StartupRefused("m2-supervised-path", summary)
                 elif window.get("framebuffer_read_ok") and window.get("mode") == "firmware":
+                    # The unified job also runs on the boot after a consumed single shot.
+                    # An open firmware panel is decisive only before any PhxAMDFB was seen.
+                    if (self.m2 and self.firmware_fallback and not seen_m2
+                            and window.get("target_panel_opened") and window.get("target_present")
+                            and self.io.m2_nvram_consumed() is True):
+                        self.m2 = False
                     if not self.m2:
                         self.observed["desktop"] = window_summary(window)
                         self._step("desktop", detail="firmware " + window.get("target_class", ""))
@@ -1492,14 +1560,14 @@ class Startup:
             raise StartupRefused("m2-head-not-piped", {"piped": piped})
         if not isinstance(frames, int):
             raise StartupRefused("m2-head-counter-unreadable", {"head0_frames": frames})
-        # The release must be the audited NATIVE-COPY path, re-read now rather than assumed from m2_arm().
-        # `flip` selects scanout out of the surface's own VRAM; the copy path must have it off.
-        if probe.get("flip") != 0:
+        # Release on native copy. Only the supervised post-release transition may change gates.
+        if probe.get("flip") != int(self.m2_zc_active):
             raise StartupRefused("m2-copy-path-changed", {"flip": probe.get("flip")})
-        # Zero copy is either genuinely absent (the live B20053A6/native-copy build) or present AND opted
-        # out (0). An unreadable OID is NOT absence: that would hide a re-enabled zero-copy path.
         zc_state, zc = probe.get("zerocopy_state"), probe.get("zerocopy")
-        if zc_state == "present":
+        if self.m2_zc_active:
+            if zc_state != "present" or zc != 1 or probe.get("surfshare") != 1:
+                raise StartupRefused("m2-arming-lost", {"zerocopy": zc, "surfshare": probe.get("surfshare")})
+        elif zc_state == "present":
             if zc != 0:
                 raise StartupRefused("m2-zerocopy-not-disabled", {"zerocopy": zc})
         elif zc_state != "absent":
@@ -1549,8 +1617,7 @@ class Startup:
             raise StartupRefused("m2-target-absent", m2_summary(probe))
         if probe.get("instances") != 1:
             raise StartupRefused("m2-target-ambiguous", m2_summary(probe))
-        if not self._m2_panel_evidence(probe, require_open=panel_open):
-            return False
+        opened = self._m2_panel_evidence(probe, require_open=panel_open)
         hold = window.get("hold")
         if hold is None:
             raise StartupRefused("m2-hold-unknown", m2_summary(probe))
@@ -1559,7 +1626,7 @@ class Startup:
             raise StartupRefused("m2-hold-restored", m2_summary(probe))
         if hold != 0:
             raise StartupRefused("m2-hold-unknown", m2_summary(probe))
-        if probe.get("headless") == 1:
+        if probe.get("headless") != 0:
             raise StartupRefused("m2-headless", m2_summary(probe))
         published = probe.get("heads_published")
         if not (isinstance(published, int) and published & 1):
@@ -1584,14 +1651,15 @@ class Startup:
         if not baseline_pids:
             # A WindowServer that only appears after the release is not attributable to this takeover.
             raise StartupRefused("m2-window-server-new", {"now": pids})
-        if not set(baseline_pids) & set(pids):
+        if baseline_pids != pids:
             raise StartupRefused("m2-window-server-restarted", {"before": baseline_pids, "now": pids})
         reports = probe.get("window_server_reports")
-        if isinstance(reports, int) and isinstance(self.m2_reports_baseline, int) and \
-                reports > self.m2_reports_baseline:
+        if not isinstance(reports, int) or reports < self.m2_reports_baseline:
+            raise StartupRefused("m2-window-server-unknown", {"reports": reports})
+        if reports > self.m2_reports_baseline:
             raise StartupRefused("m2-window-server-reports",
                                  {"before": self.m2_reports_baseline, "now": reports})
-        return True
+        return opened
 
     def _m2_gate(self, stage, probe=None):
         """Re-read the panel, hold, bound identity, fresh contract, fault, arming evidence and budget.
@@ -1626,7 +1694,7 @@ class Startup:
         if window.get("desktop_busy"):
             raise StartupRefused("claim-window-missed", m2_summary(probe))
         topology = probe.get("topology") or {}
-        if probe.get("headless") == 1:
+        if probe.get("headless") == 1 or (stage != "pre-claim" and probe.get("headless") != 0):
             raise StartupRefused("m2-headless", m2_summary(probe))
         if stage != "pre-claim":
             if topology.get("nmxaccel_count") != 1 or not window.get("accelerator_present"):
@@ -1636,7 +1704,7 @@ class Startup:
                 raise StartupRefused("m2-head-not-published", m2_summary(probe))
         if stage == "pre-release":
             self._m2_arming_evidence(probe)
-            if not self._m2_pids(probe):
+            if len(self._m2_pids(probe)) != 1:
                 raise StartupRefused("m2-window-server-absent", m2_summary(probe))
             if not isinstance(probe.get("window_server_reports"), int):
                 raise StartupRefused("m2-window-server-unknown", m2_summary(probe))
@@ -1667,6 +1735,103 @@ class Startup:
                 raise StartupRefused(reason, m2_summary(probe))
             self._sleep_until(started, timeout)
 
+    def _m2_scanout(self, previous, probe, evidence):
+        """Count useful presents and require a real scaler handoff on a scaled panel."""
+        scaled = probe["panel"].get("scaled")
+        latched = probe["panel"].get("latched")
+        evidence.update(scaled=scaled, latched=latched, handed=probe.get("handed"),
+                        blank=probe.get("blank"), failed=probe.get("failed"))
+        for key in ("blank", "failed"):
+            counts = [sample.get(key) for sample in (self.m2_baseline, previous, probe)]
+            if any(type(count) is not int for count in counts):
+                raise StartupRefused("m2-display-unverified", evidence)
+            if not counts[0] <= counts[1] <= counts[2]:
+                raise StartupRefused("m2-head-counter-reset", evidence)
+        frames = probe["head0_frames"] - self.m2_frames_baseline
+        if frames <= probe["blank"] - self.m2_baseline["blank"]:
+            return False
+        if scaled == 1:
+            return (latched == 1 and isinstance(probe.get("handed"), int)
+                    and isinstance(self.m2_baseline.get("handed"), int)
+                    and probe["handed"] > self.m2_baseline["handed"])
+        return scaled == 0 or not self.m2_zc_active
+
+    def _m2_stabilize(self, first, released_at, started, released_clock):
+        """Require a stable built-in main display and the releasing PID's Metal compositor."""
+        self.phase = "display"
+        # Leave room for the log query even when a shorter frame timeout is configured.
+        timeout = max(self.config["m2"]["settle_s"], M2_DISPLAY_WATCH_S + 8.0)
+        pid = self.m2_window_server_pids[0]
+        evidence = {"pid": pid, "reports": self.m2_reports_baseline,
+                    "allow_rule": first["allow"]["rule"], "headless": first["headless"],
+                    "head0_before": self.m2_frames_baseline, "head0_after": first["head0_frames"],
+                    "main": None, "metal": None, "ready": False}
+        self.observed["window_server_metal"] = evidence
+        previous = first
+        rejected = 0
+        healthy = 0
+        consecutive = 0
+        offline = 0
+        next_metal_probe = 0.0
+        while not self._spent(started, timeout):
+            self._m2_budget("display")
+            main = self.io.m2_main_display()
+            if main and main == evidence["main"]:
+                consecutive += 1
+            else:
+                consecutive = 1 if main else 0
+            evidence["main"] = main
+            offline = offline + 1 if main == 0 else 0
+            # Probe as soon as the main display is stable; do not wait for the
+            # 20 s observation window before the first log query. If logd is
+            # still catching up, retry with a bounded backoff while the watch
+            # window remains open. An explicit device failure still refuses
+            # immediately; an inconclusive probe stays None and fails closed.
+            if (consecutive >= 3 and evidence["metal"] is None
+                    and self.clock() >= next_metal_probe):
+                evidence["metal"] = self.io.m2_metal(pid, released_at)
+                next_metal_probe = self.clock() + 2.0
+                if evidence["metal"] is False:
+                    raise StartupRefused("m2-metal-failed", evidence)
+            probe = self.io.m2_probe()
+            self._m2_live("display", probe)
+            if not self._m2_window("display", probe, panel_open=True):
+                raise StartupRefused("m2-panel-closed", m2_summary(probe))
+            if probe["head0_frames"] < evidence["head0_after"]:
+                raise StartupRefused("m2-head-counter-reset", m2_summary(probe))
+            if probe.get("zerocopy_state") == "present" and probe.get("zc_faults") is None:
+                raise StartupRefused("m2-display-unverified", evidence)
+            if probe.get("zc_faults") not in (None, 0):
+                raise StartupRefused("m2-display-fault", m2_summary(probe))
+            # CG can report a valid desktop throughout a stream of refused transactions.
+            visible = self._m2_scanout(previous, probe, evidence)
+            failures = probe["failed"] - previous["failed"]
+            stalled = probe["head0_frames"] == previous["head0_frames"]
+            rejected = rejected + 1 if failures and stalled else 0
+            if rejected >= 3:
+                raise StartupRefused("m2-scanout-stalled", evidence)
+            if previous["panel"].get("scaled") != probe["panel"].get("scaled"):
+                healthy = 0
+            healthy = healthy + 1 if visible and not failures else 0
+            previous = probe
+            evidence["head0_after"] = probe["head0_frames"]
+            if self._spent(started, timeout):
+                break
+            if (healthy >= 3 and consecutive >= 3 and evidence["metal"]
+                    and self.clock() - released_clock >= M2_DISPLAY_WATCH_S
+                    and self.io.m2_main_display() == main):
+                if self._spent(started, timeout):
+                    break
+                self._m2_budget("display")
+                evidence["ready"] = True
+                self.observed["m2_present"] = m2_summary(probe)
+                self._step("display", "stable", "AMD Metal compositor and built-in main display")
+                return
+            self.sleep(min(1.0, max(0.0, timeout - (self.clock() - started))))
+        # Missing log access or a failed CG query gives no authority to reboot.
+        reason = "m2-display-offline" if offline >= 3 else "m2-display-unverified"
+        raise StartupRefused(reason, evidence)
+
     def _arm_m2(self, bits):
         """Arm the PhxAMDFB panel and hand it to WindowServer, only after the claim is verified.
 
@@ -1690,14 +1855,17 @@ class Startup:
         # Last read before the irreversible release; this is also the arming read-back gate.
         self.phase = "release"
         probe = self._m2_gate("pre-release")
+        self.m2_baseline = probe
         self.m2_frames_baseline = probe.get("head0_frames")
         self.m2_global_baseline = probe.get("frames")
         self.m2_window_server_pids = list(self._m2_pids(probe))
         self.m2_reports_baseline = probe.get("window_server_reports")
+        released_at = time.time()
         release = self.io.m2_release(guard=self._m2_io_guard)
         if not isinstance(release, dict) or not release.get("ok"):
             raise StartupRefused("m2-release-failed", release)
         self._step("release", "released")
+        released_clock = self.clock()
         self.phase = "panel"
 
         def panel_ready(probe_now):
@@ -1727,10 +1895,23 @@ class Startup:
                                       "global": total, "global_baseline": self.m2_global_baseline})
             return False
 
+        started = self.clock()
         settle = self._m2_wait("present", present_ready, self.config["m2"]["settle_s"],
                                "m2-present-stalled")
         self._step("present", "frames",
                    "head0 %s -> %s" % (self.m2_frames_baseline, settle.get("head0_frames")))
+        # The saved scaled mode can appear well before the 20 s observation ends.
+        # Prepare synchronous flips now. Async, DRR and policy changes wait for success.
+        enable = self.scaled_scanout and settle.get("zerocopy_state") == "present"
+        if enable and self.pm_ready()["status"] != "pm-ready":
+            raise StartupRefused("m2-pm-lost")
+        if enable:
+            self._m2_budget("scaled-scanout")
+        with self.io.m2_scaled_scanout() if enable else nullcontext():
+            self.m2_zc_active = enable
+            if enable:
+                self._step("present", "sync-flips", "scaled scanout ready before mode selection")
+            self._m2_stabilize(settle, released_at, started, released_clock)
         return bits
 
     # -- the PM daemon's readiness probes
@@ -1820,6 +2001,14 @@ class Startup:
         result = {"tool": TOOL, "status": "boot-state", "state": state, "ready": state == "ready",
                   "outcome": outcome, "phase": record.get("phase"), "boot": boot,
                   "updated": record.get("updated")}
+        if record.get("desktop") in ("firmware", "m2"):
+            result["desktop"] = record["desktop"]
+        if record.get("desktop") == "m2":
+            result["window_server_metal"] = record.get("window_server_metal")
+            result["m2_recovery_required"] = (state == "failed" and record.get("reason") in M2_RECOVERY_REASONS)
+            if state == "ready" and not (record.get("window_server_metal") or {}).get("ready"):
+                result.update(state="unknown", ready=False, reason="m2-handoff-unverified")
+                return result
         if not result["ready"]:
             result["reason"] = "startup-" + str(state)
             if record.get("detail") is not None:
@@ -1863,7 +2052,10 @@ class Startup:
                      "pm_early": self.early}
             if self.m2:
                 extra["desktop"] = "m2"
+                extra["window_server_metal"] = self.observed.get("window_server_metal")
                 extra["m2"] = self.observed.get("m2_present") or self.observed.get("m2_panel")
+            elif self.config["desktop"] == "m2":
+                extra["desktop"] = "firmware"
             self.journal.finish(boot, status, self.phase, extra=extra)
             return self._result(status, boot, source=source)
         except StartupRefused as refusal:
@@ -1873,6 +2065,7 @@ class Startup:
                      "reason": refusal.reason}
             if self.m2:
                 extra["desktop"] = "m2"
+                extra["window_server_metal"] = self.observed.get("window_server_metal")
                 extra["m2"] = (self.observed.get("m2_present") or self.observed.get("m2_panel")
                                or self.observed.get("m2_pre-release") or self.observed.get("m2_pre-arm")
                                or self.observed.get("m2_pre-claim"))
@@ -2253,7 +2446,9 @@ class LiveIO:
                     "rule": None, "armed": bool(armed), "sha256": None}
         decision = allow_list_decision(text, "WindowServer", bool(armed))
         decision.update(path=path, sha256=hashlib.sha256(text.encode("utf-8")).hexdigest())
-        decision["ready"] = decision["decision"] == "allow"
+        # '*' before '!WindowServer' bypasses the armed-only rule in NVMTLDevice.
+        decision["ready"] = (decision["decision"] == "allow" and decision["rule"].lstrip() == "!WindowServer" and
+                             allow_list_decision(text, "WindowServer", False)["decision"] == "armed-only")
         return decision
 
     def m2_allow_ready(self):
@@ -2293,7 +2488,118 @@ class LiveIO:
             names = os.listdir(M2_DIAGNOSTICS)
         except OSError:
             return None
-        return sum(1 for name in names if name.startswith("WindowServer-") or name.startswith("WindowServer_"))
+        return sum(1 for name in names if name.startswith(("WindowServer-", "WindowServer_"))
+                   and name.endswith((".ips", ".spin")))
+
+    def m2_main_display(self):
+        """Return a current built-in display ID, zero for offline, None for probe failure."""
+        try:
+            result = self._run([self.commands["osascript"], "-l", "JavaScript", "-e", M2_DISPLAY_JS],
+                               timeout=2)
+            if not result.returncode and result.stdout.strip().isdigit():
+                return int(result.stdout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def m2_metal(self, pid, released_at):
+        """Only positive activation or explicit device failure for this handoff counts."""
+        start = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(released_at))
+        predicate = ('process == "WindowServer" AND processID == %d AND ('
+                     'eventMessage CONTAINS "UP in this Metal process" OR '
+                     'eventMessage CONTAINS "Metal compositor activated" OR '
+                     'eventMessage CONTAINS "Failed to create MetalDevice" OR '
+                     'eventMessage CONTAINS "no device for WindowServer")' % pid)
+        try:
+            result = self._run([self.commands["log"], "show", "--style", "compact", "--start", start,
+                                "--predicate", predicate], timeout=M2_METAL_LOG_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode:
+            return None
+        lines = result.stdout.decode(errors="replace").splitlines()
+        if any("Failed to create MetalDevice" in line or "no device for WindowServer" in line
+               for line in lines):
+            return False
+        device = any("NVMTLDriver" in line and "UP in this Metal process" in line and "AMD" in line
+                     for line in lines)
+        if device and any("Metal compositor activated" in line for line in lines):
+            return True
+        return None
+
+    def verify_2d(self, state):
+        """Read-only acceptance during window movement. Exclude the loaded-image list from stack evidence."""
+        ws = state.get("window_server_metal") or {}
+        if not (state.get("ready") and ws.get("ready") and ws.get("metal")):
+            return {"status": "INCONCLUSIVE", "reason": "no verified M2 handoff this boot"}
+        pid = ws["pid"]
+        faults = ("debug.phx_hang_kills", "debug.phx_pm_errors", "debug.phx_soft_resets",
+                  "debug.phx_uma_vram_faults", "debug.phxfb_zc_faults")
+        counters = (M2_FRAME_COUNTER, M2_BLANK, M2_FAILED) + faults
+        scaled = ws.get("scaled") == 1
+        async_counters = ()
+        if scaled:
+            counters += (M2_HANDED, M2_SCALED_REFUSED)
+            async_counters = (M2_ASYNC, M2_ASYNC_FLIPS, M2_ASYNC_REFUSED, M2_PUBLISHED)
+
+        def snapshot():
+            if (self.window_server_pids() != [pid] or self.window_server_reports() != ws["reports"]
+                    or self.m2_main_display() != ws["main"]):
+                raise StartupRefused("WindowServer or display changed")
+            values = self._sysctl_many(counters + async_counters)
+            required = counters + async_counters if values.get(M2_ASYNC) == 1 else counters
+            if any(values.get(key) is None for key in required):
+                raise ValueError("missing frame or fault counter")
+            if any(values[key] != 0 for key in faults):
+                raise StartupRefused("nonzero GPU/display faults")
+            return values
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="m2check-") as directory:
+                path = Path(directory) / "sample.txt"
+                before = snapshot()
+                print("Move a window continuously for 3 seconds now.", file=sys.stderr, flush=True)
+                result = self._run([self.commands["sample"], str(pid), "3", "-file", str(path)], timeout=12)
+                after = snapshot()
+                if result.returncode:
+                    raise ValueError("WindowServer sampling unavailable")
+                stacks = path.read_text(errors="replace").partition("Binary Images:")[0]
+        except StartupRefused as exc:
+            return {"status": "FAIL", "reason": exc.reason}
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return {"status": "INCONCLUSIVE", "reason": str(exc)}
+        active = bool(re.search(r"CompositorMetal::(?:CompositeLayersToDestination|composite)", stacks))
+        frames = after[M2_FRAME_COUNTER] - before[M2_FRAME_COUNTER]
+        blanks = after[M2_BLANK] - before[M2_BLANK]
+        failures = after[M2_FAILED] - before[M2_FAILED]
+        report = {"pid": pid, "head0_delta": frames, "blank_delta": blanks, "fail_delta": failures,
+                  "CompositorMetal": active,
+                  "NVMTLDriver": "NVMTLDriver" in stacks, "IOPresentment": "IOPresentment" in stacks}
+        if "CompositorSW::CompositeLayersToDestination" in stacks or frames < 0 or blanks < 0 or failures:
+            return dict(report, status="FAIL")
+        presented = frames > blanks
+        if scaled:
+            handed = after[M2_HANDED] - before[M2_HANDED]
+            report["scaled_delta"] = handed
+            if handed < 0 or after[M2_SCALED_REFUSED] != before[M2_SCALED_REFUSED]:
+                return dict(report, status="FAIL", reason="scaler counter reset or refusal")
+            if before.get(M2_ASYNC) != after.get(M2_ASYNC):
+                return dict(report, status="INCONCLUSIVE", reason="async mode changed during sample")
+            if after.get(M2_ASYNC) == 1:
+                # Deferred flips bypass iop_ok_h0. Attribute global async completions to
+                # head 0 only with a new scaler latch and a single published head.
+                completed = after[M2_ASYNC_FLIPS] - before[M2_ASYNC_FLIPS]
+                report["async_delta"] = completed
+                if completed < 0 or after[M2_ASYNC_REFUSED] != before[M2_ASYNC_REFUSED]:
+                    return dict(report, status="FAIL", reason="async counter reset or refusal")
+                if before[M2_PUBLISHED] == after[M2_PUBLISHED] == 1:
+                    presented = presented or completed > blanks
+            presented = presented and handed > 0
+        if presented and active and report["NVMTLDriver"] and report["IOPresentment"]:
+            report["status"] = "PASS"
+        else:
+            report["status"] = "INCONCLUSIVE"
+        return report
 
     def m2_step_guard(self, at):
         """Called before EVERY arming read, write and read-back: hold held and boot budget not spent.
@@ -2330,12 +2636,12 @@ class LiveIO:
         window = self.claim_window()
         topology = self.m2_topology()
         panel = self.m2_panels(topology.get("target_id"))
-        names = ("debug.nmxaccel_headless", "debug.nvaccel_heads_published",
+        names = ("debug.nmxaccel_headless", M2_PUBLISHED,
                  "debug.nvaccel_heads_registered", "debug.nvaccel_heads_piped",
                  "debug.nvaccelfb", "debug.nvaccel_iop", "debug.phxagdc",
                  "debug.nvaccel_iop_flip", "debug.nvaccel_iop_sse", "debug.nvaccel_iop_vsync",
                  "debug.phxbos_flush", M2_GLOBAL_FRAME_COUNTER, M2_FRAME_COUNTER,
-                 "debug.phxfb_zc_faults")
+                 "debug.phxfb_zc_faults", M2_BLANK, M2_FAILED, M2_HANDED, "debug.phx_surfshare")
         values = self._sysctl_many(names)
         # The zero-copy OID is a TRI-state, not an int: absent (native-copy build), present, or unreadable.
         # `_sysctl_many` cannot express that, so it is probed on its own; the release gate uses the state.
@@ -2347,7 +2653,7 @@ class LiveIO:
         return {"window": window, "topology": topology, "panel": panel,
                 "instances": len(instances),
                 "headless": values.get("debug.nmxaccel_headless"),
-                "heads_published": values.get("debug.nvaccel_heads_published"),
+                "heads_published": values.get(M2_PUBLISHED),
                 "heads_registered": values.get("debug.nvaccel_heads_registered"),
                 "heads_piped": values.get("debug.nvaccel_heads_piped"),
                 "armed": values.get("debug.nvaccelfb"),
@@ -2359,6 +2665,8 @@ class LiveIO:
                 "bos_flush": values.get("debug.phxbos_flush"),
                 "frames": values.get(M2_GLOBAL_FRAME_COUNTER),
                 "head0_frames": values.get(M2_FRAME_COUNTER),
+                "blank": values.get(M2_BLANK), "failed": values.get(M2_FAILED),
+                "handed": values.get(M2_HANDED), "surfshare": values.get("debug.phx_surfshare"),
                 "zerocopy": zc_detail if zc_state == "present" else None,
                 "zerocopy_state": zc_state,
                 "zc_faults": values.get("debug.phxfb_zc_faults"),
@@ -2367,6 +2675,60 @@ class LiveIO:
                 "boot_elapsed_s": self.boot_elapsed_s(),
                 "window_server": bool(pids), "window_server_pids": pids,
                 "window_server_reports": self.window_server_reports()}
+
+    @contextmanager
+    def m2_scaled_scanout(self):
+        """Prepare the synchronous path under the zero-copy daemon's crash and fault guards."""
+        gpu = Path(self.config["phxboot_off"]).parent
+        switches = (gpu / "phx-off", gpu / "phxboot-off", gpu / "phxzc-off",
+                    M2_ZC_MARK.with_name("phxboot.pending"))
+        faults = ("debug.phxfb_zc_faults", "debug.phx_hang_kills", "debug.phx_uma_vram_faults",
+                  "debug.phx_soft_resets", "debug.phx_pm_errors")
+        values = self._sysctl_many(M2_ZC_GATES + faults)
+        if any(values[key] is None for key in faults):
+            raise StartupRefused("m2-zerocopy-fault-check")
+        if any(values[key] != 0 for key in faults):
+            raise StartupRefused("m2-display-fault")
+        if any(values[key] != 0 for key in M2_ZC_GATES[1:]) or values[M2_ZC_GATES[0]] not in (0, 1):
+            raise StartupRefused("m2-copy-path-changed")
+        try:
+            M2_ZC_MARK.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            raise StartupRefused("m2-zerocopy-pending")
+        changed = []
+        try:
+            for key in M2_ZC_GATES:
+                if any(path.exists() for path in switches):
+                    raise StartupRefused("m2-zerocopy-disabled")
+                if values[key] == 1:
+                    continue
+                if self._m2_step_timeout() < 1:
+                    raise StartupRefused("m2-hold-budget")
+                changed.append(key)
+                rc, error = self._sysctl_write(key, 1, timeout=1)
+                if rc or self._sysctl_int(key, timeout=1) != 1:
+                    raise StartupRefused("m2-zerocopy-write", {"key": key, "error": error})
+            yield
+            if any(path.exists() for path in switches):
+                raise StartupRefused("m2-zerocopy-disabled")
+            final = self._sysctl_many(faults)
+            if any(value is None for value in final.values()):
+                raise StartupRefused("m2-zerocopy-fault-check")
+            if any(final.values()):
+                raise StartupRefused("m2-display-fault")
+        except BaseException:
+            restored = True
+            for key in reversed(changed):
+                try:
+                    rc, _ = self._sysctl_write(key, 0, timeout=2)
+                    if rc or self._sysctl_int(key, timeout=1) != 0:
+                        restored = False
+                except (OSError, subprocess.TimeoutExpired):
+                    restored = False
+            if restored:
+                M2_ZC_MARK.unlink()
+            raise
+        M2_ZC_MARK.unlink()
 
     def m2_arm(self, guard=None):
         """Write the audited display-arming sysctls in order, then require their read-back.
@@ -2417,6 +2779,13 @@ class LiveIO:
             if rc != 0:
                 return {"ok": False, "reason": "write-failed", "at": name, "error": error, "writes": writes}
             expected[name] = value
+            if (name, value) in M2_ARM_PAUSES:
+                failure = stopped("settle:" + name)
+                if failure is not None:
+                    return failure
+                if self._m2_step_timeout() <= 1.0:
+                    return {"ok": False, "reason": "m2-hold-budget", "at": name, "writes": writes}
+                time.sleep(1.0)
         started = time.monotonic()
         timeout = self.config["m2"]["arm_wait_s"]
         read_names = list(dict.fromkeys(list(M2_ARM_READBACK) + list(expected)))
@@ -2454,22 +2823,29 @@ class LiveIO:
 
     def m2_release(self, guard=None):
         """Release the GPUWrangler busy hold and require it read back released."""
+        # The full probe includes several subprocesses. Close the last gap before the hold write.
+        window = self.claim_window()
+        if (window["kill_switch"] or window["mode"] != "phxamdfb" or not window["target_present"]
+                or window["target_panel_opened"] or not window["console_known"] or window["desktop_busy"]):
+            raise StartupRefused("m2-panel-open" if window["target_panel_opened"] else "claim-window-unknown",
+                                 window_summary(window))
         if guard is not None:
             stop = guard("release")
             if stop is not None:
                 return {"ok": False, "reason": "guard", "guard": stop}
-        rc, error = self._sysctl_write("debug.phxfb_hold", 0)
+        rc, error = self._sysctl_write("debug.phxfb_hold", 0, timeout=self._m2_step_timeout())
         if rc != 0:
             return {"ok": False, "reason": "write-failed", "error": error}
-        started = time.monotonic()
-        timeout = self.config["m2"]["arm_wait_s"]
-        while True:
-            hold = self._sysctl_int("debug.phxfb_hold")
+        deadline = time.monotonic() + self.config["m2"]["arm_wait_s"]
+        if self._m2_deadline is not None:
+            deadline = min(deadline, self._m2_deadline)
+        hold = None
+        while time.monotonic() < deadline:
+            hold = self._sysctl_int("debug.phxfb_hold", timeout=max(0.1, deadline - time.monotonic()))
             if hold == 0:
                 return {"ok": True, "hold": hold}
-            if time.monotonic() - started >= timeout:
-                return {"ok": False, "reason": "readback", "hold": hold}
-            time.sleep(self.config["poll_s"])
+            time.sleep(max(0.0, min(self.config["poll_s"], deadline - time.monotonic())))
+        return {"ok": False, "reason": "readback", "hold": hold}
 
     def _require_protected(self):
         """Refuse to execute anything but the audited protected entry (no shutdown arming, no killall)."""
@@ -2617,8 +2993,13 @@ def main(argv=None):
                         help="once-per-boot startup state for the PM daemon (0 ready, 1 failed, "
                              "2 pending/running, 3 boot unknown)")
     parser.add_argument("--status", action="store_true", help="print the once-per-boot journal record")
+    parser.add_argument("--verify-2d", action="store_true", help="sample the active M2 desktop during window movement")
     parser.add_argument("--rollback-dry-run", action="store_true", help="print the rollback plan and exit")
     parser.add_argument("--claim", dest="claim", action="store_true", default=None)
+    parser.add_argument("--firmware-fallback", action="store_true",
+                        help="also admit a boot already owned by the open firmware framebuffer")
+    parser.add_argument("--m2-scaled-scanout", action="store_true",
+                        help="prepare synchronous zero-copy after native M2 presents on a HiDPI trial")
     parser.add_argument("--no-claim", dest="claim", action="store_false")
     parser.add_argument("--in-kernel-boot", dest="in_kernel_boot", action="store_true", default=None,
                         help="bring the queues up with selector 129 firmware staging + selector 128 "
@@ -2675,12 +3056,16 @@ def main(argv=None):
             boot_args = ""
         _print(no_phxdebug_plan(config, boot_args))
         return 0
-    if args.boot_state:
+    if args.boot_state or args.verify_2d:
         try:
             report = Startup(config, BootJournal(config["journal"]), io).boot_state()
         except Exception as exc:
             report = {"tool": TOOL, "status": "boot-state", "state": "boot-unknown", "ready": False,
                       "detail": repr(exc)[:300]}
+        if args.verify_2d:
+            result = io.verify_2d(report)
+            _print(result)
+            return {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 2}[result["status"]]
         _print(report)
         return BOOT_STATE_EXIT.get(report["state"], 2)
     if args.pm_ready:
@@ -2708,7 +3093,14 @@ def main(argv=None):
         _print({"tool": TOOL, "status": "failed", "reason": "root-required"})
         return 77
     try:
-        result = Startup(config, BootJournal(config["journal"]), io).run()
+        startup = Startup(config, BootJournal(config["journal"]), io,
+                          firmware_fallback=args.firmware_fallback, scaled_scanout=args.m2_scaled_scanout)
+        result = startup.run()
+        # A repeated invocation returns 'closed' and cannot request another reboot.
+        if (args.firmware_fallback and result["status"] == "failed"
+                and startup.boot_state().get("m2_recovery_required") is True):
+            _print(result)
+            return M2_RECOVERY_EXIT
     except (OSError, ValueError) as exc:
         _print({"tool": TOOL, "status": "failed", "reason": "journal-error", "detail": str(exc)})
         return 75

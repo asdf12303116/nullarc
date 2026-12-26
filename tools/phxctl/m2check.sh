@@ -1,4 +1,9 @@
 #!/bin/bash
+if [ "${1:-}" = --verify-2d ]; then
+    # Only read the current journal, CG status, counters and live stacks.
+    startup=/Users/Shared/phx-v2/startup
+    exec /usr/bin/python3 -B "$startup/phx_v2_startup.py" --config "$startup/startup-config.m2.json" --verify-2d
+fi
 # M2 status after m2ws.sh (root): what IOPresentment and the display pipe made of the panel.
 T0=$(cut -d" " -f2- /tmp/m2t0 2>/dev/null)
 echo "agdc $(sysctl -n debug.phxagdc) cmds $(sysctl -n debug.phxagdc_cmds) k5 $(sysctl -n debug.phxagdc_k5) refused $(sysctl -n debug.phxagdc_refused)"

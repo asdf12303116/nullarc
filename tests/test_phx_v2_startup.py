@@ -12,6 +12,7 @@ import importlib.util
 import io as stdio
 import json
 import os
+import plistlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -244,6 +245,76 @@ class FakeIO:
         return self.claim_rc
 
 
+class M2IO(FakeIO):
+    def __init__(self):
+        super().__init__(window_mode="phxamdfb", target_panel=False, hold=1)
+        self.armed = False
+        self.before_release = {}
+        self.after_release = {}
+        self.display = 42
+        self.metal = True
+        self.flipping = False
+        self.transitions = []
+
+    @contextmanager
+    def m2_scaled_scanout(self):
+        self.transitions.append((self.hold, self.target_panel))
+        self.flipping = True
+        try:
+            yield
+        except BaseException:
+            self.flipping = False
+            raise
+
+    def claim_window(self):
+        window = super().claim_window()
+        window["instances"] = [{"class": window["target_class"]}]
+        return window
+
+    def m2_allow(self, armed):
+        return {"ready": armed, "rule": "!WindowServer"}
+
+    def m2_nvram_consumed(self):
+        return True
+
+    def m2_arm(self, guard):
+        self.armed = True
+        return {"ok": True}
+
+    def m2_release(self, guard):
+        self.hold = 0
+        self.target_panel = True
+        return {"ok": True}
+
+    def m2_probe(self):
+        identity = {"dependent_index": 0, "dependent_id": STARTUP.M2_DEPENDENT_ID}
+        topology = {"read_ok": True, "provider_count": 1, "framebuffer_count": 1, "target_count": 1,
+                    "target_id": 11, "build": 36, "stage": "V2", "startup_bits": self._bits,
+                    "identity": identity, "nmxaccel_count": int(self.claim_visible)}
+        panel = {"read_ok": True, "matched": 1, "target_id": 11, "class": "PhxAMDFB",
+                 "opened": self.target_panel}
+        frames = 0 if self.hold else 3
+        probe = dict(window=self.claim_window(), topology=topology, panel=panel, instances=1,
+                     headless=0 if self.claim_visible else None, heads_published=1, heads_registered=1,
+                     heads_piped=1, armed=int(self.armed), iop=1, agdc=1, flip=0, sse=1, vsync=1,
+                     bos_flush=0, zerocopy=0, zerocopy_state="present", frames=frames, head0_frames=frames,
+                     zc_faults=0, blank=0, failed=0, handed=0, surfshare=0,
+                     allow=self.m2_allow(True), nvram_consumed=True, boot_elapsed_s=12,
+                     window_server_pids=[333], window_server_reports=0)
+        if self.flipping:
+            probe.update(flip=1, zerocopy=1, surfshare=1)
+            panel.update(scaled=0)
+        if self.armed:
+            probe.update(self.before_release if self.hold else self.after_release)
+        return probe
+
+    def m2_main_display(self):
+        return self.display
+
+    def m2_metal(self, pid, released_at):
+        return self.metal
+
+
 class StartupTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -360,6 +431,316 @@ class StartupTest(unittest.TestCase):
                  "mesboot": paths["mesboot"], "phxctl": paths["phxctl"], "full_sh": paths["full_sh"]}
         value.update(overrides)
         return STARTUP.normalize_config(value)
+
+    def m2_runner(self, io, fallback=False, scaled=False):
+        config = self.m2_config(in_kernel_boot=True)
+        clock = FakeClock()
+        return STARTUP.Startup(config, STARTUP.BootJournal(config["journal"]), io,
+                               clock=clock, sleep=clock.sleep, firmware_fallback=fallback, scaled_scanout=scaled)
+
+    def test_m2_handoff_waits_for_stable_display(self):
+        io = M2IO()
+        samples = iter([0, 0, 40, 0, 42])
+        io.m2_main_display = lambda: next(samples, 42)
+        runner = self.m2_runner(io)
+        self.assertEqual(runner.run()["status"], "started")
+        self.assertGreaterEqual(runner.clock(), 20)
+        evidence = runner.boot_state()["window_server_metal"]
+        self.assertTrue(evidence["ready"] and evidence["metal"])
+        self.assertEqual((evidence["pid"], evidence["main"], evidence["head0_after"]), (333, 42, 3))
+        self.assertEqual(runner.run()["status"], "already-started")
+        self.assertEqual(io.kernel_calls, ["stage-fw", "boot", "claim"])
+        self.assertEqual(io.transitions, [])
+
+    def test_m2_scaled_boot_prepares_sync_flips_before_saved_mode(self):
+        io = M2IO()
+        io.boot_args_value += " phxfbhidpitrial=1"
+        runner = self.m2_runner(io, scaled=True)
+        original = io.m2_probe
+
+        def probe():
+            result = original()
+            if not io.hold:
+                result.update(head0_frames=113, blank=113)
+                if runner.clock() >= 9:
+                    self.assertTrue(io.flipping)
+                    result["panel"].update(scaled=1, latched=1)
+                    result.update(head0_frames=114, handed=1)
+            return result
+
+        io.m2_probe = probe
+        self.assertEqual(runner.run()["status"], "started")
+        self.assertEqual(io.transitions, [(0, True)])
+        evidence = runner.boot_state()["window_server_metal"]
+        self.assertEqual((evidence["scaled"], evidence["latched"], evidence["handed"]), (1, 1, 1))
+
+    def test_m2_rejects_stuck_scaled_panel_even_with_online_cg_and_metal(self):
+        io = M2IO()
+        io.boot_args_value += " phxfbhidpitrial=1"
+        runner = self.m2_runner(io, scaled=True)
+        original = io.m2_probe
+
+        def probe():
+            result = original()
+            if not io.hold:
+                result.update(head0_frames=113, blank=113)
+                if runner.clock() >= 9:
+                    result["panel"].update(scaled=1, latched=0)
+                    result["failed"] = int(runner.clock() * 120)
+            return result
+
+        io.m2_probe = probe
+        self.assertEqual(runner.run()["reason"], "m2-scanout-stalled")
+        self.assertTrue(runner.boot_state()["m2_recovery_required"])
+        self.assertFalse(io.flipping)
+
+    def test_m2_unverified_blank_or_unlatched_display_cannot_pass(self):
+        for change in ({"blank": 3}, {"failed": None}, {"handed": 0}, {"latched": 0}):
+            with self.subTest(change=change):
+                io = M2IO()
+                panel = dict(io.m2_probe()["panel"], opened=True, scaled=1, latched=1)
+                io.after_release.update(panel=panel, handed=1)
+                if "latched" in change:
+                    panel.update(change)
+                else:
+                    io.after_release.update(change)
+                runner = self.m2_runner(io)
+                self.assertEqual(runner.run()["reason"], "m2-display-unverified")
+                self.assertFalse(runner.boot_state()["m2_recovery_required"])
+
+    def test_scaled_scanout_rolls_back_partial_writes_and_respects_switches(self):
+        io = STARTUP.LiveIO(self.m2_config())
+        writes = []
+        gates = dict.fromkeys(STARTUP.M2_ZC_GATES, 0)
+        io._sysctl_many = lambda keys: {k: gates.get(k, 0) for k in keys}
+        io._sysctl_int = lambda key, timeout: gates[key]
+
+        def write(key, value, timeout):
+            writes.append((key, value))
+            gates[key] = value
+            return (1 if value and key == "debug.nvaccel_iop_flip" else 0), ""
+
+        io._sysctl_write = write
+        mark = self.tmp / "phxzc.pending"
+        with mock.patch.object(STARTUP, "M2_ZC_MARK", mark):
+            with self.assertRaisesRegex(STARTUP.StartupRefused, "zerocopy-write"), io.m2_scaled_scanout():
+                self.fail("partial write must stop")
+            self.assertFalse(mark.exists())
+            self.assertFalse(any(gates.values()))
+            self.assertEqual(writes[-1], ("debug.phx_surfshare", 0))
+            writes.clear()
+            (self.tmp / "phxzc-off").touch()
+            with self.assertRaisesRegex(STARTUP.StartupRefused, "zerocopy-disabled"), io.m2_scaled_scanout():
+                self.fail("zero-copy disabled")
+            self.assertFalse(writes)
+            mark.touch()
+            with self.assertRaisesRegex(STARTUP.StartupRefused, "zerocopy-pending"), io.m2_scaled_scanout():
+                self.fail("pending must stop")
+            self.assertTrue(mark.exists())
+
+    def test_m2_preopen_and_postrelease_failure_gates(self):
+        for change, expected in [({"window_server_pids": [777]}, "m2-window-server-restarted"),
+                                 ({"window_server_reports": 1}, "m2-window-server-reports"),
+                                 ({"head0_frames": 0}, "m2-present-other-head"),
+                                 ({"head0_frames": 0, "frames": 0}, "m2-present-stalled"),
+                                 ({"zc_faults": 1}, "m2-display-fault"),
+                                 ({"headless": 1}, "m2-headless")]:
+            with self.subTest(change=change):
+                io = M2IO()
+                io.after_release = change
+                runner = self.m2_runner(io)
+                self.assertEqual(runner.run()["reason"], expected)
+                self.assertFalse(runner.boot_state()["ready"])
+        io = M2IO()
+        io.before_release["panel"] = dict(io.m2_probe()["panel"], opened=True)
+        runner = self.m2_runner(io)
+        self.assertEqual(runner.run()["reason"], "m2-panel-open")
+        self.assertTrue(runner.boot_state()["m2_recovery_required"])
+        self.assertEqual(io.hold, 1)
+        self.assertEqual(runner.run()["status"], "closed")
+
+    def test_m2_recovery_requires_confirmed_failure(self):
+        for display, metal, reason, recover in [(0, True, "m2-display-offline", True),
+                                               (42, False, "m2-metal-failed", True),
+                                               (42, None, "m2-display-unverified", False),
+                                               (None, True, "m2-display-unverified", False)]:
+            with self.subTest(display=display, metal=metal):
+                io = M2IO()
+                io.display, io.metal = display, metal
+                runner = self.m2_runner(io)
+                self.assertEqual(runner.run()["reason"], reason)
+                self.assertIs(runner.boot_state()["m2_recovery_required"], recover)
+
+    def test_m2_recovery_exit_only_once_for_this_boot(self):
+        io = M2IO()
+        io.target_panel = True
+        config = self.m2_config(in_kernel_boot=True)
+        argv = ["--config", "fake", "--firmware-fallback"]
+        uid = os.geteuid()
+
+        def invoke():
+            # Only the CLI's first check sees root. The real journal validates its actual owner.
+            checks = iter([0])
+            with mock.patch.object(STARTUP.os, "geteuid", side_effect=lambda: next(checks, uid)):
+                return STARTUP.main(argv)
+
+        with mock.patch.object(STARTUP, "LiveIO", return_value=io), \
+                mock.patch.object(STARTUP, "_load_config", return_value=config), \
+                redirect_stdout(stdio.StringIO()):
+            self.assertEqual(invoke(), 76)
+            self.assertEqual(invoke(), 75)
+            self.assertEqual(STARTUP.main(argv + ["--boot-state"]), 1)
+
+    def test_m2_late_panel_open_prevents_hold_write(self):
+        io = STARTUP.LiveIO(self.m2_config())
+        live = M2IO()
+        live.target_panel = True
+        io.claim_window = live.claim_window
+        io._sysctl_write = mock.Mock()
+        with self.assertRaisesRegex(STARTUP.StartupRefused, "m2-panel-open"):
+            io.m2_release()
+        io._sysctl_write.assert_not_called()
+
+    def test_m2_armed_only_rule_must_win_before_wildcard(self):
+        path = self.tmp / "allow.txt"
+        config = self.m2_config()
+        config["m2"]["allow_file"] = str(path)
+        io = STARTUP.LiveIO(config)
+        for text, ready in [("*\n!WindowServer\n", False), ("!WindowServer\n*\n", True), ("!*\n", False)]:
+            path.write_text(text)
+            self.assertIs(io.m2_allow(True)["ready"], ready)
+
+    def test_m2_firmware_fallback_is_explicit_and_never_arms(self):
+        io = M2IO()
+        io.window_mode, io.target_panel, io.hold = "firmware", True, None
+        self.assertEqual(self.m2_runner(io).run()["reason"], "m2-not-on-panel")
+        runner = self.m2_runner(io, fallback=True)
+        self.assertEqual(runner.run()["status"], "started")
+        self.assertFalse(io.armed)
+        self.assertEqual(runner.boot_state()["desktop"], "firmware")
+        self.assertNotIn("window_server_metal", runner.boot_state())
+
+    def test_m2_arm_waits_and_rechecks_guard(self):
+        io = STARTUP.LiveIO(self.m2_config())
+        events = []
+        io._sysctl_probe = mock.Mock(return_value=("present", 0))
+        io._sysctl_write = lambda key, value, timeout: (events.append((key, value)) or 0, "")
+        values = dict(STARTUP.M2_ARM_SEQUENCE)
+        io._sysctl_int = lambda key, timeout: values.get(key, 1)
+        with mock.patch.object(STARTUP.time, "sleep", side_effect=events.append):
+            self.assertTrue(io.m2_arm(guard=lambda at: None)["ok"])
+        self.assertEqual([events[i-1] for i, event in enumerate(events) if event == 1.0],
+                         [("debug.nvaccelfb", 1), ("debug.nvaccelfb", 3), ("debug.phxagdc", 1)])
+        with mock.patch.object(STARTUP.time, "sleep") as pause:
+            result = io.m2_arm(guard=lambda at: {"reason": "lost"} if pause.called else None)
+        self.assertEqual(result["reason"], "guard")
+        self.assertEqual(result["at"], "debug.nvaccel_iop")
+
+    def test_m2_metal_requires_amd_and_current_compositor(self):
+        io = STARTUP.LiveIO(self.m2_config())
+        device = b"(NVMTLDriver) NVMTL: vk: UP in this Metal process - AMD Phoenix\n"
+        compositor = b"Metal compositor activated.\n"
+        for output, verdict in [(device, None), (compositor, None), (device + compositor, True),
+                                (device + compositor + b"Failed to create MetalDevice", False)]:
+            io._run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, output))
+            self.assertIs(io.m2_metal(333, time.time()), verdict)
+            self.assertIn("processID == 333", io._run.call_args[0][0][-1])
+            self.assertGreaterEqual(io._run.call_args.kwargs["timeout"], 10.0)
+        io._run = mock.Mock(side_effect=subprocess.TimeoutExpired([], 12))
+        self.assertIsNone(io.m2_metal(333, time.time()))
+
+    def test_m2_stabilize_retries_metal_probe_before_watch_window(self):
+        io = M2IO()
+        runner = self.m2_runner(io)
+        calls = []
+
+        def probe_metal(pid, released_at):
+            calls.append(runner.clock())
+            return True if len(calls) >= 3 else None
+
+        io.m2_metal = probe_metal
+        self.assertEqual(runner.run()["status"], "started")
+        self.assertTrue(runner.boot_state()["window_server_metal"]["metal"])
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertLess(calls[0], STARTUP.M2_DISPLAY_WATCH_S)
+        self.assertGreaterEqual(runner.clock(), STARTUP.M2_DISPLAY_WATCH_S)
+
+    def test_m2_unverified_metal_probe_stays_fail_closed(self):
+        io = M2IO()
+        io.metal = None
+        runner = self.m2_runner(io)
+        self.assertEqual(runner.run()["reason"], "m2-display-unverified")
+        self.assertFalse(runner.boot_state()["m2_recovery_required"])
+
+    def test_m2_2d_sample_requires_live_stacks_and_new_frames(self):
+        runner = self.m2_runner(M2IO())
+        runner.run()
+        io = STARTUP.LiveIO(self.m2_config())
+        io.window_server_pids = lambda: [333]
+        io.window_server_reports = lambda: 0
+        io.m2_main_display = lambda: 42
+        stacks = "CompositorMetal::CompositeLayersToDestination NVMTLDriver IOPresentment"
+        for text, frames, verdict in [(stacks, 7, "PASS"), (stacks, 3, "INCONCLUSIVE"),
+                                      ("Binary Images:" + stacks, 7, "INCONCLUSIVE"),
+                                      ("CompositorSW::CompositeLayersToDestination", 7, "FAIL")]:
+            delta = iter([3, frames])
+
+            def sample(argv, timeout):
+                Path(argv[-1]).write_text(text)
+                return subprocess.CompletedProcess(argv, 0)
+
+            io._run = sample
+
+            def counters(keys):
+                values = dict.fromkeys(keys, 0)
+                values[STARTUP.M2_FRAME_COUNTER] = next(delta)
+                return values
+
+            io._sysctl_many = counters
+            with redirect_stderr(stdio.StringIO()):
+                self.assertEqual(io.verify_2d(runner.boot_state())["status"], verdict)
+
+    def test_m2_2d_scaled_async_requires_completed_flips_and_panel_latches(self):
+        io = STARTUP.LiveIO(self.m2_config())
+        state = {"ready": True, "window_server_metal": {
+            "ready": True, "metal": True, "pid": 333, "reports": 0, "main": 42, "scaled": 1}}
+        io.window_server_pids = lambda: [333]
+        io.window_server_reports = lambda: 0
+        io.m2_main_display = lambda: 42
+
+        def sample(argv, timeout):
+            Path(argv[-1]).write_text("CompositorMetal::composite NVMTLDriver IOPresentment")
+            return subprocess.CompletedProcess(argv, 0)
+
+        io._run = sample
+        initial = {STARTUP.M2_FRAME_COUNTER: 589, STARTUP.M2_BLANK: 4, STARTUP.M2_HANDED: 2804,
+                   STARTUP.M2_ASYNC: 1, STARTUP.M2_PUBLISHED: 1, STARTUP.M2_ASYNC_FLIPS: 2324}
+        moving = {STARTUP.M2_HANDED: 3331, STARTUP.M2_ASYNC_FLIPS: 2851}
+
+        def check(before, after, expected):
+            snapshots = iter([before, after])
+            io._sysctl_many = lambda keys: {**dict.fromkeys(keys, 0), **next(snapshots)}
+            with redirect_stderr(stdio.StringIO()):
+                self.assertEqual(io.verify_2d(state)["status"], expected)
+
+        for key, value, verdict in [
+                (STARTUP.M2_FRAME_COUNTER, 589, "PASS"),
+                (STARTUP.M2_HANDED, 2804, "INCONCLUSIVE"),
+                (STARTUP.M2_ASYNC_FLIPS, 2324, "INCONCLUSIVE"),
+                (STARTUP.M2_ASYNC_FLIPS, None, "INCONCLUSIVE"),
+                (STARTUP.M2_ASYNC_FLIPS, 0, "FAIL"),
+                (STARTUP.M2_ASYNC, 0, "INCONCLUSIVE"),
+                (STARTUP.M2_PUBLISHED, 3, "INCONCLUSIVE"),
+                (STARTUP.M2_SCALED_REFUSED, 1, "FAIL"),
+                (STARTUP.M2_ASYNC_REFUSED, 1, "FAIL"),
+                (STARTUP.M2_FAILED, 1, "FAIL")]:
+            with self.subTest(key=key, value=value):
+                check(initial, {**initial, **moving, key: value}, verdict)
+
+        # A synchronous scaler still needs both a nonblank head-0 frame and a latch.
+        sync = {STARTUP.M2_FRAME_COUNTER: 1, STARTUP.M2_HANDED: 1, STARTUP.M2_ASYNC: None}
+        for handed, verdict in [(1, "INCONCLUSIVE"), (2, "PASS")]:
+            check(sync, {**sync, STARTUP.M2_FRAME_COUNTER: 2, STARTUP.M2_HANDED: handed}, verdict)
 
     def test_m2_config_schema_is_accepted_and_validated(self):
         config = self.m2_config()
@@ -1532,6 +1913,63 @@ class InKernelCliTest(unittest.TestCase):
         self.assertFalse(self.captured["in_kernel_boot"])
         self.assertEqual(0, self.run_flag())
         self.assertFalse(self.captured["in_kernel_boot"])
+
+
+class M2TopologyTargetTest(unittest.TestCase):
+    """The explicit M2 provider probe accepts both supported 780M PCI ids and stays unambiguous."""
+
+    @staticmethod
+    def blob(device_id, extra_device_id=None):
+        def provider(device, entry_id):
+            return {
+                "IOObjectClass": "IOPCIDevice",
+                "vendor-id": b"\x02\x10\x00\x00",
+                "device-id": device,
+                "IORegistryEntryID": entry_id,
+                "IORegistryEntryChildren": [
+                    {"IOObjectClass": "PhxBringup", "phx-build": 36, "phx-stage": "V2",
+                     "phx-startup": 31},
+                    {"IOObjectClass": "PhxAMDFB", "IORegistryEntryID": entry_id + 1,
+                     "IOFBDependentID": STARTUP.M2_DEPENDENT_ID, "IOFBDependentIndex": 0,
+                     "IORegistryEntryChildren": []},
+                    {"IOObjectClass": "NMXAccel"},
+                ],
+            }
+        entries = [provider(device_id, 0x100)]
+        if extra_device_id is not None:
+            entries.append(provider(extra_device_id, 0x200))
+        return plistlib.dumps(entries, fmt=plistlib.FMT_XML)
+
+    def test_hawk_point_and_phoenix1_bind_to_the_single_provider(self):
+        for device_id in (b"\x00\x19\x00\x00", b"\xbf\x15\x00\x00"):
+            with self.subTest(device_id=device_id.hex()):
+                result = STARTUP.parse_m2_topology(self.blob(device_id))
+                self.assertTrue(result["read_ok"])
+                self.assertEqual(1, result["provider_count"])
+                self.assertEqual(1, result["framebuffer_count"])
+                self.assertEqual(1, result["target_count"])
+                self.assertEqual(1, result["nmxaccel_count"])
+                self.assertEqual(36, result["build"])
+                self.assertEqual("V2", result["stage"])
+                self.assertEqual(31, result["startup_bits"])
+                self.assertFalse(result["panel_opened"])
+                self.assertEqual(0, result["panel_clients"])
+                self.assertIsNotNone(result["identity"])
+
+    def test_unknown_device_is_not_a_provider(self):
+        result = STARTUP.parse_m2_topology(self.blob(b"\xc8\x15\x00\x00"))
+        self.assertTrue(result["read_ok"])
+        self.assertEqual(0, result["provider_count"])
+        self.assertIsNone(result["target_id"])
+        self.assertIsNone(result["identity"])
+
+    def test_two_supported_providers_are_ambiguous_and_fail_closed(self):
+        result = STARTUP.parse_m2_topology(
+            self.blob(b"\x00\x19\x00\x00", b"\xbf\x15\x00\x00"))
+        self.assertTrue(result["read_ok"])
+        self.assertEqual(2, result["provider_count"])
+        self.assertIsNone(result["target_id"])
+        self.assertIsNone(result["identity"])
 
 
 if __name__ == "__main__":
